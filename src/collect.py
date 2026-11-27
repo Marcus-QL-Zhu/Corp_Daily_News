@@ -69,7 +69,19 @@ def _parse_date(raw):
 
 
 def parse_rss(content, limit=30):
-    """从 RSS/Atom 字节解析出条目。"""
+    """从 RSS/Atom 字节解析出条目。
+
+    源站声明的编码与实际字节不一致时会整份解析失败。实测 DigiTimes 的
+    daily.xml 声明 UTF-8，但正文里有 2 个非法 UTF-8 字节（0xa1 0xa6，
+    本该是全角引号），ET.fromstring 直接抛 ParseError —— 整个源静默
+    消失（poll.log 里天天报 [FAIL] digitimes），日报从此少一个信源。
+    这里先按 UTF-8 宽松解码、替换非法字节，再交给 XML 解析器。
+    """
+    if isinstance(content, bytes):
+        try:
+            content = content.decode("utf-8")
+        except UnicodeDecodeError:
+            content = content.decode("utf-8", errors="replace")
     root = ET.fromstring(content)
     items = []
     for node in root.iter():

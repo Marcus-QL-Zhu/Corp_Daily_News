@@ -96,8 +96,3 @@ def same_event(subj_a, title_a, subj_b, title_b, min_sim=SIM_THRESHOLD):
         return False
     threshold = min_sim if (a and b) else max(min_sim, NO_SUBJECT_SIM_THRESHOLD)
     return lexical(title_a, title_b) >= threshold
-
-
-def generic_probe(text):
-    """演练用：模拟上游新增的通用函数。"""
-    return (text or "").strip()

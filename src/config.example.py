@@ -347,6 +347,16 @@ MAIL_TO = os.environ.get("DAILY_MAIL_TO", "you@example.com")
 # 飞书接收人 open_id（ou_ 开头）。不用飞书就留空。
 FEISHU_OPEN_ID = os.environ.get("DAILY_FEISHU_OPEN_ID", "")
 
+# 飞书应用凭证（发突发推送用）。留空则不启用飞书通道。
+# App ID 在飞书开放平台「开发者后台 → 凭证与基础信息」拿。
+FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "")
+FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
+
+# SMTP 脚本目录：该目录下需有 scripts/smtp.js（Node）。
+# 留空则依次尝试：环境变量 DAILY_SMTP_DIR → 仓库内 scripts/smtp.js。
+# 都没有时报错跳过发送，不会让日报崩掉。
+SMTP_DIR = os.environ.get("DAILY_SMTP_DIR", "")
+
 # 数据与输出目录。默认仓库根目录下的 data/ 与 vault/。
 # 想改位置就设环境变量 DAILY_BASE_DIR。
 BASE_DIR = os.environ.get(

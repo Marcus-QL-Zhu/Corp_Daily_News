@@ -18,7 +18,10 @@ import requests
 
 BJ = timezone(timedelta(hours=8))
 
-FEISHU_APP_ID = "cli_REPLACED_SET_FEISHU_APP_ID_ENV"
+# 飞书应用 ID 走配置/环境变量。原来硬编码成本人的应用，
+# 外部使用者 clone 下来会往作者的应用里发消息。
+FEISHU_APP_ID = (os.environ.get("FEISHU_APP_ID")
+                 or getattr(config, "FEISHU_APP_ID", "") or "")
 FEISHU_API = "https://open.feishu.cn/open-apis"
 
 # 免打扰：22:00-07:00 不发，除非是最高级别（出口管制/关税/禁运）
@@ -28,19 +31,27 @@ _token_cache = {"token": None, "exp": 0}
 
 
 def _secret():
-    s = os.environ.get("FEISHU_APP_SECRET")
+    """飞书应用密钥。
+
+    只从环境变量 / 配置读。原来会回退去读 ~/.openclaw/.env ——
+    那是作者本机的私有路径，外部用户不存在，而且该文件不存在时
+    直接抛 FileNotFoundError，报错信息对使用者毫无意义。
+    """
+    s = os.environ.get("FEISHU_APP_SECRET") or getattr(config, "FEISHU_APP_SECRET", "")
     if s:
         return s
-    from pathlib import Path
-    for line in (Path.home() / ".openclaw/.env").read_text(encoding="utf-8").splitlines():
-        if line.startswith("FEISHU_APP_SECRET="):
-            return line.split("=", 1)[1].strip()
-    raise RuntimeError("FEISHU_APP_SECRET missing")
+    raise RuntimeError(
+        "FEISHU_APP_SECRET 未配置：设环境变量 FEISHU_APP_SECRET "
+        "（应用 ID 用 FEISHU_APP_ID），或不用飞书推送")
 
 
 def tenant_token():
     if _token_cache["token"] and _token_cache["exp"] > time.time() + 60:
         return _token_cache["token"]
+    if not FEISHU_APP_ID:
+        raise RuntimeError(
+            "FEISHU_APP_ID 未配置：设环境变量 FEISHU_APP_ID，"
+            "或不用飞书推送")
     r = requests.post(f"{FEISHU_API}/auth/v3/tenant_access_token/internal",
                       json={"app_id": FEISHU_APP_ID, "app_secret": _secret()},
                       timeout=15)

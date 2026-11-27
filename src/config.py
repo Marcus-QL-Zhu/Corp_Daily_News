@@ -182,6 +182,10 @@ PITCH_PATH = os.path.join(BASE_DIR, "pitch", "company-pitch.md")
 # ── 播报目标 ────────────────────────────────────────────────────────────
 MAIL_TO = globals().get("MAIL_TO") or os.environ.get("DAILY_MAIL_TO", "")
 FEISHU_OPEN_ID = globals().get("FEISHU_OPEN_ID") or os.environ.get("DAILY_FEISHU_OPEN_ID", "")
+FEISHU_APP_ID = globals().get("FEISHU_APP_ID") or os.environ.get("FEISHU_APP_ID", "")
+FEISHU_APP_SECRET = (globals().get("FEISHU_APP_SECRET")
+                      or os.environ.get("FEISHU_APP_SECRET", ""))
+SMTP_DIR = globals().get("SMTP_DIR") or os.environ.get("DAILY_SMTP_DIR", "")
 
 # ── 启动自检：第一次跑的人最常错的三件事，直接说出来 ────────────────────
 def check(verbose=False):

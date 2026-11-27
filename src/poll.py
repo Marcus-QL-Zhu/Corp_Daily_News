@@ -32,20 +32,35 @@ INTERVAL = 600  # 10 分钟
 def _find_dup(h, subj, topic, recent):
     """24 小时内是否已推过同一事件 / 同一线索。
 
-    两道判定，任一命中即冷却：
-      1. topic 相同 —— 模型给的稳定线索标签。政策性新闻（出口管制、关税）
+    四道判定，任一命中即冷却：
+      1. topic 完全相同 —— 模型给的稳定线索标签。政策性新闻（出口管制、关税）
          抽不出实体、字面又千差万别，只能靠这一层。
-      2. 同事件 —— 主体交集 + 标题字面相似（dedup.same_event），兜住
+      2. topic 近似相同 —— 模型给同一件事的 topic 写法不统一
+         （「美对华AI芯片出口管制」vs「AI服务器出口管制」），
+         精确相等挡不住，会把昨天推过的同一件事再推一遍。
+      3. 同事件 —— 主体交集 + 标题字面相似（dedup.same_event），兜住
          模型 topic 给得不一致的漏网。
+      4. 共享实词片段 —— 同一件事不同媒体的标题字面差很远
+         （「美国新规生效，英伟达停供四国服务器」vs
+         「断供！英伟达暂停向东南亚四国交付AI服务器」，字面相似度仅 0.312），
+         但会共享「英伟达」「四国」「服务器」等实词。
     """
+    headline = h.get("headline") or ""
     if topic:
         for prev in recent:
-            if (prev.get("topic") or "").strip() == topic:
+            pt = (prev.get("topic") or "").strip()
+            if pt and pt == topic:
                 return {**prev, "by": "topic"}
+        for prev in recent:
+            if dedup.same_topic(topic, prev.get("topic")):
+                return {**prev, "by": "topic-similar"}
     for prev in recent:
-        if dedup.same_event(subj, h.get("headline") or "",
+        if dedup.same_event(subj, headline,
                             prev.get("subject"), prev.get("headline") or ""):
             return {**prev, "by": "event"}
+    for prev in recent:
+        if dedup.shared_terms(headline, prev.get("headline") or ""):
+            return {**prev, "by": "terms"}
     return None
 
 
@@ -99,8 +114,17 @@ def one_round(verbose=True, dry=False):
         if verbose:
             print(f"    本轮只判定 {len(judged)}/{len(fresh)} 条，"
                   f"余 {summary['deferred']} 条留到下一轮")
-    if not dry:
-        state.mark_seen(judged, None)
+    # 命中的条目先不登记为已见：推送可能失败（免打扰时段 / 飞书报错），
+    # 一旦登记就等于永久丢弃。原流程在这里把 hits 全部 mark_seen，
+    # 结果 22:00-07:00 之间的突发判定被系统性吞掉（静默丢稿）。
+    # 只有真正处理完的条目才登记：判了没命中的、命中且推送成功的、
+    # 命中但被事件冷却挡下的。推送失败的留在外面等下一轮再推。
+    judged_keys = {state.url_key(it.get("url")) for it in judged if it.get("url")}
+    hit_keys = {state.url_key(h["item"].get("url")) for h in hits if h["item"].get("url")}
+    settled = judged_keys - hit_keys      # 判了但没命中突发：正常登记
+    if not dry and settled:
+        state.mark_seen([it for it in judged
+                         if state.url_key(it.get("url")) in settled], None)
 
     # 事件级冷却：同一事件 24 小时内只推第一条（SPEC §0.2 去重红线）
     recent = state.recent_alerts(hours=24)
@@ -109,6 +133,7 @@ def one_round(verbose=True, dry=False):
         if state.already_alerted(it.get("url")):
             if verbose:
                 print(f"    跳过（已推送过）：{h['headline'][:30]}")
+            state.mark_seen([it], None)     # 早前已推送过：登记为已见
             continue
         subj = dedup.subject_key(it)
         topic = (h.get("topic") or "").strip()
@@ -117,10 +142,13 @@ def one_round(verbose=True, dry=False):
             summary["cooldown"] += 1
             if verbose:
                 ts = datetime.fromtimestamp(dup["sent_at"]).strftime("%m-%d %H:%M")
-                why = "同线索" if dup.get("by") == "topic" else "同事件"
+                why = {"topic": "同线索", "topic-similar": "同线索(近似)",
+                       "event": "同事件", "terms": "共享关键词"}.get(
+                           dup.get("by"), "同事件")
                 print(f"    冷却（{why}，已于 {ts} 推过 "
                       f"「{(dup.get('topic') or dup['headline'])[:16]}」）："
                       f"{h['headline'][:24]}")
+            state.mark_seen([it], None)     # 冷却命中：已处理，登记为已见
             state.mark_judged(it.get("url"))
             continue
         if dry:
@@ -138,6 +166,7 @@ def one_round(verbose=True, dry=False):
                                detail=h.get("detail"), urgency=h.get("urgency"),
                                subject=subj, source_id=it.get("source_id"),
                                topic=topic)
+            state.mark_seen([it], None)     # 推送成功：登记为已见
             state.mark_judged(it.get("url"))
             summary["pushed"] += 1
             recent.append({"url_key": it.get("url"), "headline": h.get("headline") or "",
@@ -145,6 +174,12 @@ def one_round(verbose=True, dry=False):
                            "sent_at": int(time.time())})
             # 多推几条时间隔一下，避免飞书限流
             time.sleep(1.5)
+        else:
+            # 推送失败（免打扰时段 / 飞书异常）：不登记为已见，
+            # 下一轮还能再判定再推。静默丢弃是最坏结果。
+            summary["deferred"] += 1
+            if verbose:
+                print(f"    推送未成功，不登记已见，下轮重试：{h['headline'][:24]}")
 
     return summary
 

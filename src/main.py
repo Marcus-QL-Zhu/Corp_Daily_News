@@ -311,8 +311,13 @@ def alert_carryover(items, history):
             continue                    # 已刊出过，不重复
         topic = (a.get("topic") or "").strip()
         sig = topic or (a.get("title") or k)
+        # 同一线索只接一条。topic 近似也算同一线索 —— 模型给同一件事的
+        # 标签写法不统一（美对华AI芯片出口管制 / AI服务器出口管制），
+        # 精确相等会让同一条故事在日报里出现两次。
         if sig in seen_topic:
-            continue                    # 同一线索只接一条
+            continue
+        if any(dedup.same_topic(sig, s2) for s2 in seen_topic):
+            continue
         seen_topic.add(sig)
 
         rule = a.get("rule") or ""
@@ -387,6 +392,11 @@ def run(send=True, day=None):
     now = datetime.now(BJ)
     day = day or now.strftime("%Y-%m-%d")
     print(f"=== {config.REPORT_NAME} 流水线 {now.strftime('%Y-%m-%d %H:%M')} ===")
+
+    # 建表（幂等）。main.py 原先从不调 state.init()，而 run_daily.py / poll.py
+    # 都调 —— 全新环境（clone 后 data/ 不存在）直接跑 main.py 会报
+    # "no such table: daily_items"。
+    state.init()
 
     # 1 采集
     print("[1/7] 采集")
@@ -482,9 +492,13 @@ def run(send=True, day=None):
 
     kept = [it for it in items if it.get("keep") and int(it.get("score") or 0) >= th(it)]
     # 已判突发的条目不再受信源门槛限制（突发判定比日报评分更严）
+    # 用 id() 比身份：`it not in kept` 用的是 dict 的内容相等，
+    # 两个字段完全相同但来源不同的条目会被误判为「已在 kept 里」。
+    kept_ids = {id(x) for x in kept}
     for it in items:
-        if it.get("_carried") and it.get("keep") and it not in kept:
+        if it.get("_carried") and it.get("keep") and id(it) not in kept_ids:
             kept.append(it)
+            kept_ids.add(id(it))
     line_of = {k: v["name"] for k, v in config.PRODUCT_LINES.items()}
     for it in kept:
         it["line_name"] = line_of.get(it.get("line")) if it.get("line") else None
@@ -582,10 +596,32 @@ def run(send=True, day=None):
     if send:
         import subprocess
         subject = f"{config.REPORT_NAME} · {day} 早报"
+        # SMTP 脚本路径从配置读。原先硬编码成本机的
+        # /home/admin/.openclaw/workspace/skills/imap-smtp-email，
+        # 外部使用者 clone 下来一定发不出邮件（找不到就 FileNotFoundError）。
+        # 现在：先看配置，再看环境变量，最后找仓库内的 scripts/smtp.js。
+        # 都找不到就明确报错并跳过发送（不登记 daily_items，重试可重发）。
+        smtp_dir = config.SMTP_DIR
+        smtp_script = os.path.join(smtp_dir, "scripts", "smtp.js")
+        if not (smtp_dir and os.path.isfile(smtp_script)):
+            smtp_dir = os.environ.get("DAILY_SMTP_DIR") or ""
+            smtp_script = os.path.join(smtp_dir, "scripts", "smtp.js")
+        if not (smtp_dir and os.path.isfile(smtp_script)):
+            local = os.path.join(config.BASE_DIR, "scripts", "smtp.js")
+            if os.path.isfile(local):
+                smtp_script = local
+                smtp_dir = config.BASE_DIR
+        if not os.path.isfile(smtp_script):
+            print("--- 未找到 SMTP 脚本，跳过发送。")
+            print(f"    期望路径：{os.path.join('<SMTP_DIR>', 'scripts', 'smtp.js')}")
+            print("    请设置环境变量 DAILY_SMTP_DIR 指向含 scripts/smtp.js 的目录，")
+            print("    或把该脚本放到本仓库的 scripts/ 下。")
+            print("    （日报内容已生成，可查看 vault/ 目录；未发信故不登记 daily_items）")
+            return summary
         r = subprocess.run(
             ["node", "scripts/smtp.js", "send", "--to", config.MAIL_TO,
              "--subject", subject, "--html-file", out_html],
-            cwd="/home/admin/.openclaw/workspace/skills/imap-smtp-email",
+            cwd=smtp_dir,
             capture_output=True, text=True, timeout=180)
         print("--- send:", r.stdout.strip()[-300:] or r.stderr.strip()[-300:])
         try:

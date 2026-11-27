@@ -36,31 +36,51 @@ def check_resources():
     """返回 (ok, msg)。磁盘或内存不足视为可恢复。"""
     total, used, free = shutil.disk_usage("/")
     free_gb = free / (1024 ** 3)
-    mem = {}
-    with open("/proc/meminfo") as f:
-        for line in f:
-            k, v = line.split(":", 1)
-            mem[k.strip()] = int(v.split()[0]) // 1024  # MB
-    avail_mb = mem.get("MemAvailable", 0)
+    # 内存：/proc/meminfo 是 Linux 专有。非 Linux（macOS）读不到就跳过
+    # 这项检查，只查磁盘 —— 原先直接 open() 抛 FileNotFoundError，
+    # 而 check_resources() 在重试循环的 try 之外，会终止整个重试流程。
+    avail_mb = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                if k.strip() == "MemAvailable":
+                    avail_mb = int(v.split()[0]) // 1024  # MB
+                    break
+    except OSError:
+        pass
 
     problems = []
     if free_gb < MIN_DISK_GB:
         problems.append(f"磁盘仅剩 {free_gb:.2f}GB（需 >{MIN_DISK_GB}GB）")
-    if avail_mb < MIN_MEM_MB:
+    if avail_mb is not None and avail_mb < MIN_MEM_MB:
         problems.append(f"可用内存仅 {avail_mb}MB（需 >{MIN_MEM_MB}MB）")
     if problems:
         return False, "；".join(problems)
-    return True, f"磁盘 {free_gb:.1f}GB / 内存 {avail_mb}MB"
+    mem_txt = f"内存 {avail_mb}MB" if avail_mb is not None else "内存未检测"
+    return True, f"磁盘 {free_gb:.1f}GB / {mem_txt}"
 
 
 def already_sent(day):
-    """今天是否已成功发过日报。"""
+    """今天是否已成功发过日报。
+
+    原来用 note LIKE '%{day}%' 判断。note 是自由文本，
+    只要里面出现别的日期（例如 "retry after 2026-12-01"），
+    就会误判成「今天已发过」→ 当天日报被静默跳过。
+    改成精确解析 note 前缀：成功的日报 note 形如
+    "2026-11-27 kept=12 clusters=8 top5=5"（dry 跑前面加 "[DRY] "）。
+    """
     with state.conn() as c:
-        r = c.execute(
-            "SELECT COUNT(*) n FROM runs WHERE kind='daily' AND ok=1 "
-            "AND note LIKE ? AND note NOT LIKE '%[DRY]%'",
-            (f"%{day}%",)).fetchone()
-        return (r["n"] or 0) > 0
+        rows = c.execute(
+            "SELECT note FROM runs WHERE kind='daily' AND ok=1 "
+            "ORDER BY id DESC LIMIT 50").fetchall()
+    for r in rows:
+        note = (r["note"] or "").strip()
+        if note.startswith("[DRY]"):
+            continue          # dry 跑不算「已发送」
+        if note.startswith(f"{day} "):
+            return True
+    return False
 
 
 def notify(text):
@@ -129,6 +149,15 @@ def main():
     now = datetime.now(BJ)
     day = now.strftime("%Y-%m-%d")
     print(f"=== 日报 {day} 启动 {now.strftime('%H:%M:%S')} ===")
+
+    # 配置自检：README 教用户跑「启动自检」，但代码里从来没人调它，
+    # 配置写错了要等到跑完整条流水线才炸。自检有硬错误就早退。
+    ok_cfg, problems = config.check(verbose=True)
+    if not ok_cfg:
+        for pr in problems:
+            print(f"  配置问题：{pr}")
+        print("  修好 src/config_local.py（或环境变量）后再跑。")
+        return 1
 
     if send and already_sent(day):
         print(f"  今日日报已成功发送过，跳过（幂等）")

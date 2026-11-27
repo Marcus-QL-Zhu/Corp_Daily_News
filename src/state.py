@@ -98,9 +98,43 @@ def init():
                 c.execute(f"ALTER TABLE alerts ADD COLUMN {col} {decl}")
 
 
+# 只剥掉跟踪类参数，保留内容相关参数（?id= / ?p= / ?artid=）。
+# 原来的做法是把整个 query 丢掉，于是同路径不同文章的 URL 会塌缩成同一个
+# key：seen_urls / daily_items / alerts 三张表都拿它当主键，
+# 结果同一站点的多篇报道只留一条，其余被跨天去重门全部拦掉。
+_TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "spm", "from", "from_source", "source", "ref", "referrer", "share_token",
+    "share_source", "tt_from", "wxshare_count", "_ga", "gclid", "fbclid",
+}
+
+
 def url_key(url):
+    """URL 归一化主键。
+
+    保留内容相关 query，只剥跟踪参数；参数按字典序排列，
+    保证同一篇文章的不同参数顺序得到同一个 key。
+    """
     import re
-    u = (url or "").strip().lower()
+    from urllib.parse import urlsplit, parse_qsl, urlencode
+    u = (url or "").strip()
+    if not u:
+        return ""
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        parts = None
+    if parts and parts.query:
+        kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                if k.lower() not in _TRACKING_PARAMS]
+        query = urlencode(sorted(kept))
+        path = parts.path or ""
+        netloc = re.sub(r"^www\.", "", (parts.netloc or "").lower())
+        key = f"{netloc}{path}"
+        if query:
+            key = f"{key}?{query}"
+        return key.rstrip("/") if not query else key
+    u = u.lower()
     u = re.sub(r"[?#].*$", "", u)
     u = re.sub(r"^https?://(www\.)?", "", u)
     return u.rstrip("/")

@@ -237,6 +237,163 @@ def test_s9_pitch_placeholders_stripped():
         analyze.config.PITCH_PATH = old
 
 
+
+# ── S10: 突发冷却门挡不住「同一件事不同写法」（2026-11-27 15:00 重复推送）──
+def test_s10_cooldown_catches_rewritten_topic():
+    print("\n[S10] 同一件事不同 topic 写法 / 不同媒体标题 → 应冷却")
+    import dedup, poll
+
+    # 11-26 16:10 已推：topic='美对华AI芯片出口管制'，标题含「英伟达停供四国服务器」
+    # 11-27 15:00 来了：topic='AI服务器出口管制'，标题「英伟达暂停向东南亚四国交付AI服务器」
+    prev = [{"url_key": "digitimes.com/news/a20261126vl220/x.html",
+             "title": "美国新规生效，英伟达停供四国服务器",
+             "headline": "美国新规生效，英伟达停供四国服务器",
+             "subject": set(), "topic": "美对华AI芯片出口管制",
+             "sent_at": 1795680621}]
+    h = {"headline": "英伟达暂停向东南亚四国交付AI服务器",
+         "topic": "AI服务器出口管制"}
+
+    dup = poll._find_dup(h, set(), h["topic"], prev)
+    check("S10 topic 写法不同也能冷却", dup is not None)
+    check("S10 冷却原因可辨（topic-similar/terms）",
+          dup is not None and dup.get("by") in ("topic", "topic-similar", "event", "terms"),
+          f"by={dup.get('by') if dup else None}")
+
+    check("S10 same_topic 识别同线索",
+          dedup.same_topic("AI服务器出口管制", "美对华AI芯片出口管制") is True)
+    check("S10 same_topic 不误判不同线索",
+          dedup.same_topic("艾为电子收购钰泰半导体", "三星显示入股ams OSRAM") is False)
+    check("S10 same_topic 不误判不同关税线",
+          dedup.same_topic("美301关税调查", "美产能过剩关税") is False)
+
+    check("S10 shared_terms 抓住换词标题",
+          dedup.shared_terms("美国新规生效，英伟达停供四国服务器",
+                             "断供！英伟达暂停向东南亚四国交付AI服务器") is True)
+    check("S10 shared_terms 不误判不同故事",
+          dedup.shared_terms("美301方案台湾维持15%，东南亚厂税率更高",
+                             "美国拟对印度商品加征最高25%关税") is False)
+    check("S10 shared_terms 不误判模板稿",
+          dedup.shared_terms("美国新出口管制引发国产GPU板块集体抛售",
+                             "艾为电子启动收购钰泰半导体") is False)
+
+    # 真·新事件不该被挡
+    prev2 = [{"url_key": "x", "title": "艾为电子启动收购钰泰半导体",
+              "headline": "艾为电子启动收购钰泰半导体", "subject": set(),
+              "topic": "艾为电子收购钰泰半导体", "sent_at": 1795675818}]
+    dup2 = poll._find_dup({"headline": "三星显示2.1亿欧元入股ams OSRAM成最大股东",
+                            "topic": "三星显示入股ams OSRAM"}, set(),
+                           "三星显示入股ams OSRAM", prev2)
+    check("S10 真·新事件不被误挡", dup2 is None)
+
+
+# ── S11: url_key 保留内容相关 query，只剥跟踪参数 ──
+def test_s11_url_key_keeps_content_query():
+    print("\n[S11] url_key 不塌缩不同文章")
+    import state
+    check("S11 ?id=1 与 ?id=2 是不同 key",
+          state.url_key("http://site.com/a.php?id=1") != state.url_key("http://site.com/a.php?id=2"))
+    check("S11 跟踪参数被剥掉",
+          state.url_key("https://www.ti.com/p/x?utm_source=a&id=7")
+          == state.url_key("https://ti.com/p/x?id=7"))
+    check("S11 参数顺序无关",
+          state.url_key("http://s.com/a.php?id=1&p=2") == state.url_key("http://s.com/a.php?p=2&id=1"))
+    check("S11 无 query 时行为不变",
+          state.url_key("https://www.ti.com/product/x/") == "ti.com/product/x")
+
+
+# ── S12: already_sent 精确解析，不被 note 里其他日期误命中 ──
+def test_s12_already_sent_precise():
+    print("\n[S12] 幂等判定不被其他日期误命中")
+    import os, tempfile, state as st, run_daily
+    tmp = tempfile.mkdtemp()
+    old_db = st.DB_PATH
+    old_rs = run_daily.state
+    try:
+        st.DB_PATH = os.path.join(tmp, "t.db")
+        run_daily.state = st
+        st.init()
+        # note 里含别的日期：旧的 LIKE '%2026-11-27%' 会误命中
+        st.start_run("daily")
+        st.finish_run(1, True, "2026-11-28 retry after 2026-11-27")
+        check("S12 note 含其他日期不算今天已发",
+              run_daily.already_sent("2026-11-27") is False)
+        check("S12 note 含其他日期仍认出自己的那天",
+              run_daily.already_sent("2026-11-28") is True)
+        # dry 不算已发送
+        st.start_run("daily")
+        st.finish_run(2, True, "[DRY] 2026-11-29 kept=1")
+        check("S12 dry 不算已发送", run_daily.already_sent("2026-11-29") is False)
+        # 失败不算已发送
+        st.start_run("daily")
+        st.finish_run(3, False, "2026-11-30 失败")
+        check("S12 失败不算已发送", run_daily.already_sent("2026-11-30") is False)
+        # 正常成功
+        st.start_run("daily")
+        st.finish_run(4, True, "2026-12-01 kept=12 clusters=8 top5=5")
+        check("S12 当天成功算已发送", run_daily.already_sent("2026-12-01") is True)
+    finally:
+        st.DB_PATH = old_db
+        run_daily.state = old_rs
+
+
+# ── S13: 推送失败/免打扰时段不把条目永久标记为已见 ──
+def test_s13_push_failure_not_marked_seen():
+    print("\n[S13] 推送失败不丢稿")
+    import os, tempfile, state as st, poll
+    tmp = tempfile.mkdtemp()
+    old_db = st.DB_PATH
+    old_ps = poll.state
+    st.DB_PATH = os.path.join(tmp, "t.db")
+    poll.state = st
+    st.init()
+    item = {"url": "http://x/1", "title": "英伟达暂停向东南亚四国交付AI服务器"}
+    st.mark_seen([item], None)
+    check("S13 已登记后 filter_unseen 排除它",
+          st.filter_unseen([item]) == [])
+
+    # 关键行为（真实行为测试，不看源码顺序）：
+    # 命中突发但推送失败 → 条目不得进 seen_urls，下一轮还能再推。
+    import types
+    old_alert = poll.alert
+    old_collect = poll.collect
+    old_main = poll.main
+    try:
+        st.init()
+        it = {"url": "http://x/fail", "title": "英伟达暂停向东南亚四国交付AI服务器",
+              "source_id": "s1", "summary": "x"}
+        poll.collect = types.SimpleNamespace(
+            collect_all=lambda *a, **k: [{"ok": True, "not_modified": False, "items": [it]}])
+        poll.main = types.SimpleNamespace(dedupe_url=lambda x: x)
+        poll.alert = types.SimpleNamespace(
+            judge_alerts=lambda *a, **k: ([{"item": it, "rule": "B", "urgency": "normal",
+                                            "headline": "英伟达暂停向东南亚四国交付AI服务器",
+                                            "detail": "d", "line": None,
+                                            "topic": "AI服务器出口管制"}], [it]),
+            push=lambda *a, **k: False)          # 推送失败
+        s = poll.one_round(verbose=False, dry=False)
+        check("S13 推送失败时 deferred 计数 +1", s.get("deferred", 0) >= 1, str(s))
+        check("S13 推送失败的条目没有进 seen_urls",
+              st.is_seen("http://x/fail") is False,
+              "推送失败却已标记已见 → 这条永远不会再推（静默丢稿）")
+
+        # 推送成功 → 应登记为已见
+        it2 = {"url": "http://x/ok", "title": "某条真突发", "source_id": "s1", "summary": "x"}
+        poll.collect = types.SimpleNamespace(
+            collect_all=lambda *a, **k: [{"ok": True, "not_modified": False, "items": [it2]}])
+        poll.alert = types.SimpleNamespace(
+            judge_alerts=lambda *a, **k: ([{"item": it2, "rule": "B", "urgency": "normal",
+                                            "headline": "某条真突发", "detail": "d",
+                                            "line": None, "topic": "某线索"}], [it2]),
+            push=lambda *a, **k: True)           # 推送成功
+        poll.one_round(verbose=False, dry=False)
+        check("S13 推送成功的条目已登记为已见", st.is_seen("http://x/ok") is True)
+    finally:
+        poll.alert = old_alert
+        poll.collect = old_collect
+        poll.main = old_main
+        st.DB_PATH = old_db
+        poll.state = old_ps
+
 def main():
     print("=" * 60)
     print("Corp_Daily_News 回归测试")
@@ -245,7 +402,11 @@ def main():
                test_s3_malformed_llm_output, test_s3b_post_raises_real_error,
                test_s4_carryover_survives_policy_gate, test_s5_alert_judged_length,
                test_s6_norm_entity_type, test_s7_vendor_re_word_boundary,
-               test_s8_iso_millisecond, test_s9_pitch_placeholders_stripped):
+               test_s8_iso_millisecond, test_s9_pitch_placeholders_stripped,
+               test_s10_cooldown_catches_rewritten_topic,
+               test_s11_url_key_keeps_content_query,
+               test_s12_already_sent_precise,
+               test_s13_push_failure_not_marked_seen):
         try:
             fn()
         except Exception as e:

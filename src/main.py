@@ -18,6 +18,7 @@ import analyze
 import collect
 import config
 import dedup
+import health
 import mail
 import render
 import state
@@ -409,6 +410,16 @@ def run(send=True, day=None):
     ok_src = sum(1 for r in results if r["ok"])
     print(f"      {ok_src}/{len(results)} 源可用，{len(raw)} 条原始")
 
+    # 信源健康度：算出哪些源坏了，给邮件加提示。
+    # 告警本身由 poll.py 每 10 分钟负责（更快），这里只取提示文本，
+    # 避免日报和轮询同时发两条一样的飞书。
+    health_rows, _ = health.check(notify=False)
+    health_hint, has_degraded = health.mail_hint(health_rows)
+    if has_degraded:
+        print(f"      ⚠ 信源异常：{health_hint}")
+    else:
+        print("      信源健康：全部正常")
+
     # 2 判重
     items = dedupe_url(raw)
     print(f"[2/7] 判重：{len(raw)} → {len(items)}")
@@ -576,7 +587,8 @@ def run(send=True, day=None):
     weekday = "一二三四五六日"[now.weekday()]
     day_label = f"{day} 周{weekday}"
     html = mail.render(day_label, top5, recruit, groups,
-                       {"total": len(clustered), "merged": merged})
+                       {"total": len(clustered), "merged": merged},
+                       health_hint=health_hint)
 
     os.makedirs(os.path.dirname(out_html), exist_ok=True)
     with open(out_html, "w", encoding="utf-8") as f:
@@ -589,6 +601,7 @@ def run(send=True, day=None):
         "top5": [x["title_zh"] for x in top5],
         "recruit": bool(recruit), "html": out_html,
         "sources_ok": ok_src, "sources_total": len(results),
+        "sources_degraded": [r["source_id"] for r in health_rows if r["broken"]],
         "elapsed_s": round(time.time() - t_start, 1),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))

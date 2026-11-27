@@ -22,6 +22,7 @@ import alert
 import collect
 import config
 import dedup
+import health
 import main
 import state
 
@@ -76,6 +77,14 @@ def one_round(verbose=True, dry=False):
     """
     t0 = time.time()
     res = collect.collect_all(config.SOURCES, verbose=verbose, use_cache=True)
+
+    # 信源健康度：采集完立刻检查，源坏了当场发飞书。
+    # 不等日报 —— 突发轮询每 10 分钟一次，比日报快得多，
+    # 源彻底坏掉时能第一时间知道。
+    try:
+        health.check(notify=True)
+    except Exception as e:
+        print(f"  [健康度] 检查异常（不影响轮询）: {type(e).__name__}: {str(e)[:80]}")
 
     raw_new = []
     errors = 0

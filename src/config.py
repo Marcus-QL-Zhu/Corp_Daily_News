@@ -97,6 +97,20 @@ DISTRIBUTOR_ACTIONS = globals().get("DISTRIBUTOR_ACTIONS") or []
 
 ALERT_CARRYOVER_HOURS = globals().get("ALERT_CARRYOVER_HOURS", 36)
 ALERT_CARRYOVER_MAX = globals().get("ALERT_CARRYOVER_MAX", 6)
+
+# ── 信源健康度告警（2026-11-27）────────────────────────────────────────
+# 起因：DigiTimes 连续 53 轮解析失败，日报里该源条目为 0，
+# 而日志里只有一行 [FAIL]，不主动翻日志根本发现不了。
+#
+# SOURCE_FAIL_THRESHOLD：连续失败几轮算「这个源坏了」。
+#   取 3 而不是 1：网络抖动是常态（实测 EDN 偶发一次 ConnectionReset、
+#   eetrend_new 偶发一次 ReadTimeout，下一轮就恢复），阈值 1 会让这类
+#   抖动每次都发飞书告警，很快就没人看告警了。
+#   取 3 仍能抓住真故障：确定性解析错误会连挂几十轮，第 3 轮就告警
+#   （约 30 分钟内发现）。
+SOURCE_FAIL_THRESHOLD = globals().get("SOURCE_FAIL_THRESHOLD", 3)
+# 同一故障的飞书告警去重窗口（小时）。坏了发一次，恢复发一次。
+SOURCE_ALERT_COOLDOWN_H = globals().get("SOURCE_ALERT_COOLDOWN_H", 6)
 ALERT_SCORE_FLOOR = globals().get("ALERT_SCORE_FLOOR", {"A": 62, "B": 56})
 THRESHOLDS = globals().get("THRESHOLDS", {"T1": 40, "T1_5": 44, "T2": 44})
 LOOKBACK_DAYS = globals().get("LOOKBACK_DAYS", 7)

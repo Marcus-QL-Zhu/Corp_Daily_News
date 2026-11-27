@@ -65,6 +65,23 @@ CREATE TABLE IF NOT EXISTS daily_items (
   is_baseline INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS daily_day ON daily_items (day);
+
+-- 信源健康度（2026-11-27）
+-- 起因：DigiTimes 连续 53 轮解析失败，日报里该源条目为 0，
+-- 而日志只有一行 [FAIL]，不主动翻日志根本发现不了。
+-- 这里把「连续失败次数 / 故障起始时刻 / 是否已告警」落库，
+-- 让日报能主动提示，也避免同一故障反复发飞书。
+CREATE TABLE IF NOT EXISTS source_health (
+  source_id     TEXT PRIMARY KEY,
+  consecutive   INTEGER NOT NULL DEFAULT 0,   -- 连续失败次数
+  total         INTEGER NOT NULL DEFAULT 0,   -- 累计失败次数
+  last_error    TEXT,
+  last_ok_at    INTEGER,
+  last_fail_at  INTEGER,
+  broken_since  INTEGER,                     -- 本次故障起始时刻
+  notified      INTEGER NOT NULL DEFAULT 0,   -- 已发过「源坏了」飞书告警
+  just_recovered INTEGER NOT NULL DEFAULT 0   -- 刚恢复，等着发「已恢复」通知
+);
 """
 
 
@@ -268,6 +285,85 @@ def recent_failures(kind, since_ts):
         r = c.execute("SELECT COUNT(*) n FROM runs WHERE kind=? AND started_at>=? "
                       "AND ok=0", (kind, since_ts)).fetchone()
         return r["n"] if r else 0
+
+
+# ── 信源健康度（2026-11-27）────────────────────────────────────────────
+def record_source_ok(source_id):
+    """一次抓取成功：清零连续失败计数。
+
+    just_recovered 只在「这个源之前真的坏过」时置 1。
+    首次部署时所有源都没有失败历史，last_ok_at 也是新的 ——
+    若靠时间新鲜度判断恢复，会给每个源各发一条「已恢复」，纯属噪音。
+    """
+    now = int(time.time())
+    with conn() as c:
+        row = c.execute("SELECT consecutive, notified, total FROM source_health "
+                        "WHERE source_id=?", (source_id,)).fetchone()
+        # 只有「确实告警过」才算坏过。抖动失败 1~2 轮就恢复的源，
+        # 不该在恢复时再发一条「信源恢复」。
+        was_broken = bool(row and row["notified"])
+        c.execute(
+            "INSERT INTO source_health (source_id, consecutive, total, last_ok_at, "
+            "broken_since, notified, just_recovered) VALUES (?,0,0,?,NULL,0,?) "
+            "ON CONFLICT(source_id) DO UPDATE SET consecutive=0, last_ok_at=?, "
+            "broken_since=NULL, notified=0, just_recovered=?",
+            # 5 个占位符：insert 的 (source_id, last_ok_at, just_recovered)
+            #           update 的 (last_ok_at, just_recovered)
+            (source_id, now, 1 if was_broken else 0,
+             now, 1 if was_broken else 0))
+        return was_broken
+
+
+def record_source_fail(source_id, error=""):
+    """一次抓取失败：累加计数。返回 (连续失败次数, 是否首次失败)。"""
+    now = int(time.time())
+    with conn() as c:
+        row = c.execute("SELECT consecutive, broken_since FROM source_health "
+                        "WHERE source_id=?", (source_id,)).fetchone()
+        n = (row["consecutive"] if row else 0) + 1
+        since = row["broken_since"] if row and row["broken_since"] else now
+        err = (error or "")[:300]
+        c.execute(
+            "INSERT INTO source_health (source_id, consecutive, total, last_error, "
+            "last_fail_at, broken_since) VALUES (?,1,1,?,?,?) "
+            "ON CONFLICT(source_id) DO UPDATE SET consecutive=?, total=total+1, "
+            "last_error=?, last_fail_at=?, broken_since=?",
+            (source_id, err, now, since,
+             n, err, now, since))
+        return n, (n == 1)
+
+
+def source_health():
+    """所有源的健康度快照（dict 列表）。"""
+    with conn() as c:
+        rows = c.execute("SELECT * FROM source_health").fetchall()
+    return [dict(r) for r in rows]
+
+
+def degraded_sources(threshold=1):
+    """当前处于故障状态的源（连续失败 ≥ threshold）。"""
+    return [h for h in source_health() if h["consecutive"] >= threshold]
+
+
+def pending_recoveries():
+    """待发「已恢复」通知的源（just_recovered=1）。"""
+    with conn() as c:
+        rows = c.execute("SELECT * FROM source_health WHERE just_recovered=1").fetchall()
+    return [dict(r) for r in rows]
+
+
+def clear_recovery(source_id):
+    """清掉 just_recovered 标记（通知已发）。"""
+    with conn() as c:
+        c.execute("UPDATE source_health SET just_recovered=0 WHERE source_id=?",
+                  (source_id,))
+
+
+def mark_notified(source_id, flag=1):
+    """标记某源是否已发过飞书告警，避免同一故障反复打扰。"""
+    with conn() as c:
+        c.execute("UPDATE source_health SET notified=? WHERE source_id=?",
+                  (flag, source_id))
 
 
 def stats():

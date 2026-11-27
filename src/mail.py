@@ -29,7 +29,7 @@ def _anchor(key):
     return f"sec-{key}"
 
 
-def render(day_label, top5, recruit, groups, counts):
+def render(day_label, top5, recruit, groups, counts, health_hint=None):
     """groups: [{'key','name','items'}]，按 LINE_ORDER 排好"""
     P = []
     A = P.append
@@ -62,6 +62,19 @@ def render(day_label, top5, recruit, groups, counts):
       f'<div style="color:#a8c0d8;font-size:12px;margin-top:4px;">{_esc(day_label)}</div></td>')
     A('<td align="right"><div style="color:#7fa3c4;font-size:11px;">内部资料<br>请勿外传</div></td>')
     A('</tr></table></td></tr>')
+
+    # ── 0. 信源健康度提示（只有源坏了才出现）──
+    # 位置放在顶部、正文之前：读者第一眼就知道「这期不全」，
+    # 而不是读到一半才发现少了某类内容。
+    # 正常时不做任何提示，避免给日常阅读添噪音。
+    if health_hint:
+        A('<tr><td class="px" style="padding:20px 28px 0;">')
+        A('<table width="100%" cellpadding="0" cellspacing="0" '
+          'style="background:#fff7f0;border:1px solid #ffd8b1;border-radius:6px;">')
+        A('<tr><td style="padding:12px 16px;font-size:12.5px;color:#8a4b08;'
+          'line-height:1.7;">')
+        A(f'<b>⚠ 信源异常</b>　{_esc(health_hint)}')
+        A('</td></tr></table></td></tr>')
 
     # ── 1. TOP 5 ──
     A('<tr><td class="px" style="padding:24px 28px 0;">')

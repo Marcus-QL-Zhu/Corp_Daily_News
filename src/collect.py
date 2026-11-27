@@ -202,6 +202,15 @@ def collect_all(sources, verbose=True, use_cache=False):
         if use_cache:
             etag, lm = state.get_http(src["id"])
         res = collect_one(src, etag, lm)
+        # 健康度记账：304（未变更）也算「这个源活着」。
+        # 解析失败 / 超时 / HTTP 错误都算失败。
+        try:
+            if res.get("ok"):
+                state.record_source_ok(src["id"])
+            else:
+                state.record_source_fail(src["id"], res.get("error") or "")
+        except Exception:
+            pass
         if res.get("ok") and not res.get("not_modified"):
             if use_cache and (res.get("etag") or res.get("last_modified")):
                 state.set_http(src["id"], res.get("etag"), res.get("last_modified"))

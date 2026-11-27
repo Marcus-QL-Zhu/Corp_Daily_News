@@ -159,6 +159,22 @@ def main():
         print("  修好 src/config_local.py（或环境变量）后再跑。")
         return 1
 
+    # 信源健康度：日报侧兜底检查一次并尝试发飞书告警。
+    # poll.py 每 10 分钟也会检查，但日报是「这期内容不全」的最后一关，
+    # 这里再确认一次，避免轮询进程没起来时故障被漏掉。
+    # 放在幂等判断之前：日报已发过时虽然不用再发，但源坏了仍要告知。
+    try:
+        import health
+        rows, sent = health.check(notify=send)
+        broken = [r for r in rows if r["broken"]]
+        if broken:
+            print(f"  ⚠ 信源异常 {len(broken)} 个："
+                  + "、".join(f"{r['name']}({r['consecutive']}轮)" for r in broken))
+        else:
+            print("  信源健康：全部正常")
+    except Exception as e:
+        print(f"  [健康度] 检查异常（不影响日报）: {type(e).__name__}: {str(e)[:80]}")
+
     if send and already_sent(day):
         print(f"  今日日报已成功发送过，跳过（幂等）")
         return 0

@@ -394,6 +394,108 @@ def test_s13_push_failure_not_marked_seen():
         st.DB_PATH = old_db
         poll.state = old_ps
 
+
+# ── S14: 信源健康度（2026-11-27）──────────────────────────────────────
+# 起因：DigiTimes 连续 53 轮解析失败，日报里该源条目为 0，
+# 而日志里只有一行 [FAIL]，不主动翻日志根本发现不了。
+def test_s14_source_health():
+    print("\n[S14] 信源健康度：故障告警 + 日报提示")
+    import os, tempfile, time, sqlite3
+    import state as st, health, config
+
+    tmp = tempfile.mkdtemp()
+    old_db, old_hs = st.DB_PATH, health.state
+    try:
+        st.DB_PATH = os.path.join(tmp, "t.db")
+        health.state = st
+        st.init()
+
+        # 场景1：首次部署，源都正常 → 不该有任何通知
+        for sid in ("digitimes", "eetimes", "ti"):
+            st.record_source_ok(sid)
+        rows, sent = health.check(notify=False)
+        check("S14 首次部署不发恢复通知",
+              len(st.pending_recoveries()) == 0 and sent == 0)
+        check("S14 全部正常时日报无提示",
+              health.mail_hint(rows) == (None, False))
+
+        # 场景2：抖动 1 轮（EDN 式 ConnectionReset）→ 不该算坏
+        st.record_source_fail("edn", "ConnectionError: Connection aborted")
+        rows, _ = health.check(notify=False)
+        r = [x for x in rows if x["source_id"] == "edn"][0]
+        check("S14 单轮抖动不算源坏了", r["broken"] is False)
+        st.record_source_ok("edn")
+        check("S14 抖动恢复不发恢复通知",
+              len(st.pending_recoveries()) == 0)
+
+        # 场景3：连挂到阈值 → 算坏，日报出提示条
+        for _ in range(config.SOURCE_FAIL_THRESHOLD):
+            st.record_source_fail("digitimes", "ParseError: not well-formed")
+        rows, _ = health.check(notify=False)
+        r = [x for x in rows if x["source_id"] == "digitimes"][0]
+        check("S14 连挂到阈值判定为坏", r["broken"] is True)
+        hint, degraded = health.mail_hint(rows)
+        check("S14 坏源时日报有提示", degraded is True and "DigiTimes" in hint)
+        check("S14 提示含失败轮数", f"连续失败 {config.SOURCE_FAIL_THRESHOLD} 轮" in hint)
+
+        # 场景4：告警成功 → 恢复时发一次恢复通知
+        st.mark_notified("digitimes", 1)
+        st.record_source_ok("digitimes")
+        pend = [x["source_id"] for x in st.pending_recoveries()]
+        check("S14 恢复后待发恢复通知", pend == ["digitimes"], f"pend={pend}")
+        st.clear_recovery("digitimes")
+        st.mark_notified("digitimes", 0)
+        check("S14 恢复通知发完不再重复",
+              len(st.pending_recoveries()) == 0)
+
+        # 场景5：飞书发送失败 → notified 不置位，下轮会重试
+        tmp2 = tempfile.mkdtemp()
+        st.DB_PATH = os.path.join(tmp2, "t2.db")
+        st.init()
+        for _ in range(config.SOURCE_FAIL_THRESHOLD):
+            st.record_source_fail("elecfans", "ParseError")
+        old_send = health._send
+        health._send = lambda *a, **k: False
+        try:
+            rows, sent = health.check(notify=True)
+        finally:
+            health._send = old_send
+        rec = [x for x in st.source_health() if x["source_id"] == "elecfans"][0]
+        check("S14 告警发送失败不置 notified（可重试）",
+              sent == 0 and rec["notified"] == 0)
+
+        # 场景6：down_for 文案（要连挂到阈值才算坏，否则 down_for 不计）
+        st.DB_PATH = os.path.join(tmp, "t.db")
+        for _ in range(config.SOURCE_FAIL_THRESHOLD):
+            st.record_source_fail("digitimes", "ParseError")
+        con = sqlite3.connect(st.DB_PATH)
+        con.execute("UPDATE source_health SET broken_since=? WHERE source_id='digitimes'",
+                    (int(time.time()) - 3 * 3600 - 25 * 60,))
+        con.commit()
+        con.close()
+        rows, _ = health.check(notify=False)
+        r = [x for x in rows if x["source_id"] == "digitimes"][0]
+        check("S14 故障时长文案正确",
+              r["down_for_text"] == "3 小时 25 分钟", r["down_for_text"])
+    finally:
+        st.DB_PATH = old_db
+        health.state = old_hs
+
+
+# ── S15: 健康度提示条只在有故障时出现在邮件里 ──
+def test_s15_health_hint_in_mail():
+    print("\n[S15] 日报邮件健康度提示条")
+    import mail
+    hint = ("1 个信源抓取异常，本期日报缺少这些来源的内容：DigiTimes"
+            "（连续失败 3 轮，已持续 8 小时 47 分钟）。")
+    html = mail.render("2026-11-28 周六", [], None, [],
+                       {"total": 0, "merged": 0}, health_hint=hint)
+    check("S15 有故障时邮件含提示条", "信源异常" in html and "DigiTimes" in html)
+    html2 = mail.render("2026-11-28 周六", [], None, [],
+                        {"total": 0, "merged": 0})
+    check("S15 无故障时邮件不含提示条", "信源异常" not in html2)
+    check("S15 无故障时连告警符号都没有", "⚠" not in html2)
+
 def main():
     print("=" * 60)
     print("Corp_Daily_News 回归测试")
@@ -406,7 +508,9 @@ def main():
                test_s10_cooldown_catches_rewritten_topic,
                test_s11_url_key_keeps_content_query,
                test_s12_already_sent_precise,
-               test_s13_push_failure_not_marked_seen):
+               test_s13_push_failure_not_marked_seen,
+               test_s14_source_health,
+               test_s15_health_hint_in_mail):
         try:
             fn()
         except Exception as e:

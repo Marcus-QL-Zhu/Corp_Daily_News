@@ -85,6 +85,11 @@ if _missing:
 COMPANY_EN = globals().get("COMPANY_EN") or COMPANY
 COMPANY_TICKER = globals().get("COMPANY_TICKER") or ""
 INDUSTRY_NAME = globals().get("INDUSTRY_NAME") or "本行业"
+# 简称：提示词里当主语用（「本公司是…设计公司」而不是「本公司是…」）。
+# 没有单独配置时用全称 —— 措辞变了模型判定会漂移，所以不要随便改。
+COMPANY_SHORT = globals().get("COMPANY_SHORT") or COMPANY
+# 行业简称：alert 提示词里用（「模拟芯片设计」而不是「模拟与嵌入式芯片」）。
+INDUSTRY_SHORT = globals().get("INDUSTRY_SHORT") or INDUSTRY_NAME
 INDUSTRY_KW = globals().get("INDUSTRY_KW") or []
 
 COMPETITORS = globals().get("COMPETITORS") or {}
@@ -112,6 +117,17 @@ SOURCE_FAIL_THRESHOLD = globals().get("SOURCE_FAIL_THRESHOLD", 3)
 # 同一故障的飞书告警去重窗口（小时）。坏了发一次，恢复发一次。
 SOURCE_ALERT_COOLDOWN_H = globals().get("SOURCE_ALERT_COOLDOWN_H", 6)
 ALERT_SCORE_FLOOR = globals().get("ALERT_SCORE_FLOOR", {"A": 62, "B": 56})
+
+# ── keep 条件的措辞 ────────────────────────────────────────────────────
+# 这段话直接决定模型判 keep=true/false，改动会让判定结果漂移。
+# 各行业措辞不同（本公司要写「与芯片无关的经营新闻」，通用行业写「与本公司
+# 业务无关的终端发布」），所以做成配置项而不是写死在提示词里。
+# KEEP_TRUE_COND 支持 {cn_lines} 占位符，会替换成中文数字的线数。
+KEEP_TRUE_COND = globals().get("KEEP_TRUE_COND") or "与上述产品线或上下游有实质关联"
+KEEP_FALSE_ITEMS = globals().get("KEEP_FALSE_ITEMS") or [
+    "与本公司业务无关的终端发布", "招聘广告", "纯活动通知",
+    "纯观点无事实", "明显软文通稿且无任何信息增量",
+]
 THRESHOLDS = globals().get("THRESHOLDS", {"T1": 40, "T1_5": 44, "T2": 44})
 LOOKBACK_DAYS = globals().get("LOOKBACK_DAYS", 7)
 TOP_N = globals().get("TOP_N", 5)
@@ -130,11 +146,37 @@ POLICY_FACT_RE = globals().get("POLICY_FACT_RE") or (
 # 现在全部从 PRODUCT_LINES 派生：顺序 = dict 插入顺序，标签 = 每条线的 tag 字段。
 LINE_ORDER = list(PRODUCT_LINES.keys())
 TAG_LINE = {k: (v.get("tag") or v.get("name") or k) for k, v in PRODUCT_LINES.items()}
+# 产品线「名」与「标签」两种拼法，提示词里用：
+#   analyze 用全名（电池管理、电源管理…），alert 用短标签（电池管理/电源管理…）
+LINE_NAMES = [PRODUCT_LINES[k].get("name") or k for k in LINE_ORDER]
+LINE_TAGS = [TAG_LINE[k] for k in LINE_ORDER]
+
+
+def cn_number(n):
+    """阿拉伯数字转中文数字。
+
+    提示词里写「六条产品线」而不是「6 条产品线」——
+    两者对模型的说服力不同，改动会让判定结果漂移。
+    改配置导致线数变化时，用这个保持措辞一致。
+    """
+    d = "零一二三四五六七八九"
+    if n < 10:
+        return d[n]
+    if n < 20:
+        return "十" + (d[n % 10] if n % 10 else "")
+    if n < 100:
+        return d[n // 10] + "十" + (d[n % 10] if n % 10 else "")
+    return str(n)
 LINE_NAME = {k: (v.get("name") or k) for k, v in PRODUCT_LINES.items()}
 
 # ── 派生：分组 dict → 扁平列表 ──────────────────────────────────────────
 COMPETITOR_SET = [x.strip() for v in COMPETITORS.values() for x in v if x and x.strip()]
 CUSTOMER_SET = [x.strip() for v in CUSTOMERS.values() for x in v if x and x.strip()]
+
+
+def keep_true_cond():
+    """keep 条件的完整措辞（把 {cn_lines} 换成中文数字的线数）。"""
+    return KEEP_TRUE_COND.replace("{cn_lines}", cn_number(len(PRODUCT_LINES)))
 
 
 def norm_entity(name):

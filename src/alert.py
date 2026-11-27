@@ -101,7 +101,7 @@ def _card(text):
 
 
 # ── 判定 ────────────────────────────────────────────────────────────────
-ALERT_PROMPT = """你在为{company}（{industry}，产品线：{lines}）做突发新闻判定。
+ALERT_PROMPT = """你在为{company}（{industry}，{cn_lines}条产品线：{lines}）做突发新闻判定。
 
 对每条资料判断：是否值得「立刻」推送给业务负责人（不等日报）。
 
@@ -114,15 +114,15 @@ B. 行业级冲击 —— 出口管制/关税/禁运/强制标准切换；头部
 - 存储、内存、面板、晶圆代工等大宗价格行情与分析
 - 由价格变化衍生的市场反应稿（板块涨跌、股价、抛售、资金流向）
 - 媒体分析稿、综述稿、流向地图、产业链推演、评论
-- 自家公告、客户新品、研报观点、拆解评测
+- {company_short}自身公告、客户新品、研报观点、拆解评测
 
 输出 JSON 对象 {"items": [...]}，items 里每条一个对象，顺序与资料一致：
 {"alert": true/false,
  "rule": "A" 或 "B" 或 null,
  "urgency": "high" 或 "normal",
  "headline": "一句话，≤30字，说清谁做了什么",
- "detail": "2-3句，含关键数字与对公司的直接关联，≤120字",
- "line": "六条线之一的中文名或 null",
+ "detail": "2-3句，含关键数字与对{company_short}的直接关联，≤120字",
+ "line": "{cn_lines}条线之一的中文名或 null",
  "topic": "事件线索的稳定短标签，≤14字"}
 
 topic 用于 24 小时内同线索只推一次。判断方式：把这条归到它所属的那条
@@ -177,8 +177,10 @@ def judge_alerts(new_items, api_key=None, model="deepseek-chat", max_n=15,
     # 提示词里还有 JSON 示例的花括号。
     prompt = (ALERT_PROMPT
               .replace("{company}", config.COMPANY)
-              .replace("{industry}", config.INDUSTRY_NAME)
-              .replace("{lines}", " / ".join(v["name"] for v in config.PRODUCT_LINES.values()))
+              .replace("{company_short}", config.COMPANY_SHORT)
+              .replace("{industry}", config.INDUSTRY_SHORT)
+              .replace("{cn_lines}", config.cn_number(len(config.PRODUCT_LINES)))
+              .replace("{lines}", "/".join(config.LINE_TAGS))
               .replace("{items}", lines))
 
     try:

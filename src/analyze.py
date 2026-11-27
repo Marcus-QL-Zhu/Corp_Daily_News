@@ -70,11 +70,11 @@ def build_prompt(cfg, batch):
         f'- {k}（{v["name"]}）：{"/".join(v["kw"][:12])}'
         for k, v in cfg.PRODUCT_LINES.items())
 
-    return f"""你在为{cfg.COMPANY}（{cfg.COMPANY_TICKER}）内部新闻播报做判定。{cfg.COMPANY}是{cfg.INDUSTRY_NAME}设计公司，{len(cfg.PRODUCT_LINES)} 条产品线：{"、".join(v["name"] for v in cfg.PRODUCT_LINES.values())}。
+    return f"""你在为{cfg.COMPANY}（{cfg.COMPANY_TICKER}）内部新闻播报做判定。{cfg.COMPANY_SHORT}是{cfg.INDUSTRY_NAME}设计公司，{cfg.cn_number(len(cfg.PRODUCT_LINES))}条产品线：{"、".join(cfg.LINE_NAMES)}。
 
 对每一条资料判断并输出 JSON 数组，每条一个对象：
 
-1. keep：true/false。true 的条件是「与上述产品线或上下游有实质关联」。以下一律 false：与本公司业务无关的终端发布、招聘广告、纯活动通知、纯观点无事实、明显软文通稿且无任何信息增量。
+1. keep：true/false。true 的条件是「{cfg.keep_true_cond()}」。以下一律 false：{"、".join(cfg.KEEP_FALSE_ITEMS)}。
 2. score：0-100 重要性分。评分只看五点，不要综合印象：
    - 事实密度：有具体型号/参数/金额/时间/客户名 +15；只有形容词 -10
    - 主体权重：竞对或客户公司的实质动作 +20；行业机构/标准组织 +10；其他 +0
@@ -85,7 +85,7 @@ def build_prompt(cfg, batch):
      “XX路径与考验”“XX元年未放量”这类评论稿，都没有明确行为主体和动作，
      一律扣 20 分。厂商自己发布新品/宣布量产/签约/并购，属于事件，不扣。
    基线 30 分。厂商纯通稿最多 45 分。
-3. line：六条线之一，key 取值只能是 {" / ".join(cfg.PRODUCT_LINES.keys())}。判断不清给 null。
+3. line：{cfg.cn_number(len(cfg.PRODUCT_LINES))}条线之一，key 取值只能是 {" / ".join(cfg.PRODUCT_LINES.keys())}。判断不清给 null。
    边界：驱动负载（开关/马达/LED/栅极）归 driver；变换电压（AC-DC/DC-DC/LDO/PMIC）归 power；与电池直接耦合（充电/保护/电量计）归 battery。
 4. line_secondary：0-2 个次相关产品线 key。
 5. type：产品发布 / 技术突破 / 产能供应链 / 财务经营 / 并购融资 / 人事组织 / 政策标准 / 客户导入 / 价格行情 / 研究报告
@@ -110,7 +110,7 @@ def build_prompt(cfg, batch):
 注意：CIS（CMOS 图像传感器）、SPAD（单光子雪崩二极管）、ToF（飞行时间测距）是传感芯片线的重要组成部分。涉及韦尔股份/豪威、思特威、格科微、灵明光子、阜时科技、芯视界、宇称电子等的 CIS/SPAD/ToF 产品动态，属于传感芯片线，且是竞对动作，不要判为无关。
 客户名录（共 {len(cfg.CUSTOMER_SET)} 家）：{"、".join(cfg.CUSTOMER_SET)}
 
-六条产品线关键词：
+{cfg.cn_number(len(cfg.PRODUCT_LINES))}条产品线关键词：
 {line_desc}
 
 资料列表：

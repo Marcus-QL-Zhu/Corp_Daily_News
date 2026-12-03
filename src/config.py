@@ -85,7 +85,7 @@ if _missing:
 COMPANY_EN = globals().get("COMPANY_EN") or COMPANY
 COMPANY_TICKER = globals().get("COMPANY_TICKER") or ""
 INDUSTRY_NAME = globals().get("INDUSTRY_NAME") or "本行业"
-# 简称：提示词里当主语用（「本公司是…设计公司」而不是「本公司是…」）。
+# 简称：提示词里当主语用（「某某是…设计公司」而不是「某某科技是…」）。
 # 没有单独配置时用全称 —— 措辞变了模型判定会漂移，所以不要随便改。
 COMPANY_SHORT = globals().get("COMPANY_SHORT") or COMPANY
 # 行业简称：alert 提示词里用（「模拟芯片设计」而不是「模拟与嵌入式芯片」）。
@@ -120,7 +120,7 @@ ALERT_SCORE_FLOOR = globals().get("ALERT_SCORE_FLOOR", {"A": 62, "B": 56})
 
 # ── keep 条件的措辞 ────────────────────────────────────────────────────
 # 这段话直接决定模型判 keep=true/false，改动会让判定结果漂移。
-# 各行业措辞不同（本公司要写「与芯片无关的经营新闻」，通用行业写「与本公司
+# 各行业措辞不同（芯片公司写「与芯片无关的经营新闻」，通用行业写「与本公司
 # 业务无关的终端发布」），所以做成配置项而不是写死在提示词里。
 # KEEP_TRUE_COND 支持 {cn_lines} 占位符，会替换成中文数字的线数。
 KEEP_TRUE_COND = globals().get("KEEP_TRUE_COND") or "与上述产品线或上下游有实质关联"

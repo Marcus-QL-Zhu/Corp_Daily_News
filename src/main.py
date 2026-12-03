@@ -156,15 +156,25 @@ def gc_day_news(vault, day):
 
 
 # ── 跨天去重（URL 硬门 + 同事件软门）──────────────────────────────────
-def cross_day_filter(items, history, min_sim=0.55):
-    """丢掉「过去 N 天已刊出过」的条目。
+def cross_day_filter(items, history, min_sim=0.55, index=None):
+    """丢掉「已刊出过」的条目。
 
     两道门，命中任一即丢，无例外白名单：
-      1. URL 硬门：url_key 出现在 daily_items（逐字相同，最可靠）
+      1. URL 硬门：url_key 出现在 daily_items（逐字相同，最可靠）—— **永久**
       2. 同事件软门：主体有交集 且 标题字面相似度高（换源/换标题重发）
+
+    2026-12-03：两道门都不再有时间窗。
+      - URL 门用 history 全量（永久门）：同一个 URL 只要发过一次就不再发。
+        代价：一条 URL 永远不会因为「过了期」而重新入刊 —— 这是刻意的，
+        「旧事有新进展才跟」是另一个功能（目前未实现），不是查重该管的事。
+      - 软门用 EventIndex（主体桶 + bigram 倒排）替代全表线性扫，
+        一年 7000 条历史时从 0.54s 降到毫秒级。
+      历史规模不再随时效窗口衰减，查重与时效彻底解耦。
+
     返回 (kept, dropped)。dropped 里的条目带 _dup_reason 供日志用。
     """
     hist_keys = {h["url_key"] for h in history if h.get("url_key")}
+    idx = index if index is not None else dedup.EventIndex(history)
     kept, dropped = [], []
     for it in items:
         k = state.url_key(it.get("url"))
@@ -172,16 +182,9 @@ def cross_day_filter(items, history, min_sim=0.55):
             it["_dup_reason"] = "url"
             dropped.append(it)
             continue
-        s_it = subject_key(it)
-        hit = None
-        for h in history:
-            if s_it and h["subject"] and not (s_it & h["subject"]):
-                continue
-            if lexical(it.get("title_zh", ""), h["title"]) >= min_sim:
-                hit = h
-                break
+        hit = idx.find(it.get("title_zh", ""), subject_key(it), min_sim=min_sim)
         if hit:
-            it["_dup_reason"] = f"event@{hit['day']}"
+            it["_dup_reason"] = f"event@{hit[1]}"
             dropped.append(it)
             continue
         kept.append(it)
@@ -388,11 +391,16 @@ def alert_carryover(items, history):
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────
-def run(send=True, day=None):
+def run(send=True, day=None, accept=False):
     t_start = time.time()
     now = datetime.now(BJ)
     day = day or now.strftime("%Y-%m-%d")
     print(f"=== {config.REPORT_NAME} 流水线 {now.strftime('%Y-%m-%d %H:%M')} ===")
+    if accept:
+        print("    [验收模式] 不登记 daily_items、不写生产 vault")
+        send_vault = False
+    else:
+        send_vault = send
 
     # 建表（幂等）。main.py 原先从不调 state.init()，而 run_daily.py / poll.py
     # 都调 —— 全新环境（clone 后 data/ 不存在）直接跑 main.py 会报
@@ -425,15 +433,23 @@ def run(send=True, day=None):
     print(f"[2/7] 判重：{len(raw)} → {len(items)}")
 
     # 2.1 跨天硬门（URL）——先拦掉已刊出过的，省判定 token
-    history = state.daily_history(day, days=config.LOOKBACK_DAYS)
-    hist_urls = {h["url_key"] for h in history if h.get("url_key")}
+    # 2026-12-03：改为**永久门**。历史不再有时间窗 —— 同一个 URL 只要
+    # 发过一次就不再发。查重要的是「永不遗忘」，时效交给 2.5 管。
+    history = state.daily_history(day)
+    hist_urls = state.published_urls(day)
     if hist_urls:
         before = len(items)
         items = [it for it in items if state.url_key(it.get("url")) not in hist_urls]
-        print(f"[2.1] 跨天URL去重：{before} → {len(items)} "
-              f"（比对 {len(history)} 条历史，回溯 {config.LOOKBACK_DAYS} 天）")
+        print(f"[2.1] 跨天URL去重（永久）：{before} → {len(items)} "
+              f"（比对 {len(history)} 条历史 / {len(hist_urls)} 个唯一 URL）")
     else:
         print("[2.1] 跨天URL去重：无历史记录，跳过")
+
+    # 2.2 事件门索引（主体桶 + bigram 倒排）—— 建一次，供 3.5 复用
+    event_index = dedup.EventIndex(history)
+    print(f"[2.2] 事件门索引：{len(history)} 条历史 → "
+          f"{len(event_index.by_subject)} 个主体桶 / "
+          f"{len(event_index.bigram_index)} 个 bigram 桶")
 
     # 2.5 时效过滤
     fresh, stale = [], 0
@@ -455,11 +471,11 @@ def run(send=True, day=None):
     # 3.5 跨天同事件软门（换源/改标题重发）
     if history:
         before = len(items)
-        items, dropped = cross_day_filter(items, history)
+        items, dropped = cross_day_filter(items, history, index=event_index)
         if dropped:
             for d in dropped[:8]:
                 print(f"      丢 {d['_dup_reason']:14} {d.get('title_zh','')[:34]}")
-        print(f"[3.5] 跨天事件去重：{before} → {len(items)}（丢弃 {len(dropped)}）")
+        print(f"[3.5] 跨天事件去重（永久）：{before} → {len(items)}（丢弃 {len(dropped)}）")
     else:
         print("[3.5] 跨天事件去重：无历史记录，跳过")
 
@@ -552,8 +568,8 @@ def run(send=True, day=None):
     # 8 写 MD
     print("[7/7] 落 MD")
     # 演练模式写到沙箱：dry run 曾把正式 vault 与 out-<day>.html 覆盖，
-    # 导致已发出的日报被改。send=False 时一律不碰正式目录。
-    if send:
+    # 导致已发出的日报被改。send=False 或验收模式时一律不碰正式目录。
+    if send_vault:
         vault = config.VAULT
         os.makedirs(os.path.dirname(config.DB_PATH), exist_ok=True)
         out_html = os.path.join(config.BASE_DIR, "build", f"out-{day}.html")
@@ -568,7 +584,7 @@ def run(send=True, day=None):
         it["md_path"] = rel
     render.write_daily_md(vault, day, clustered, top5, recruit)
     print(f"      {len(clustered)} 篇新闻 + 1 篇日报 → {vault}")
-    if send:
+    if send_vault:
         moved = gc_day_news(vault, day)
         if moved:
             print(f"      清理当日孤儿 {len(moved)} 篇 → {vault}/.trash/gc-{day.replace('-', '')}")
@@ -586,10 +602,13 @@ def run(send=True, day=None):
 
     weekday = "一二三四五六日"[now.weekday()]
     day_label = f"{day} 周{weekday}"
+    banner = None
+    if accept:
+        banner = (f"验收日报（测试刊，非正式早报）—— 新闻截止到 "
+                  f"{now.strftime('%Y-%m-%d %H:%M')}，本次未进查重基线")
     html = mail.render(day_label, top5, recruit, groups,
                        {"total": len(clustered), "merged": merged},
-                       health_hint=health_hint)
-
+                       health_hint=health_hint, banner=banner)
     os.makedirs(os.path.dirname(out_html), exist_ok=True)
     with open(out_html, "w", encoding="utf-8") as f:
         f.write(html)
@@ -642,8 +661,11 @@ def run(send=True, day=None):
         except Exception:
             sent = False
         if sent:
-            state.record_daily(clustered, day)
-            print(f"--- 已登记 {len(clustered)} 条到 daily_items（{day}）")
+            if accept:
+                print(f"--- [验收] 已发信但**不登记** {len(clustered)} 条到 daily_items")
+            else:
+                state.record_daily(clustered, day)
+                print(f"--- 已登记 {len(clustered)} 条到 daily_items（{day}）")
         else:
             print("--- 发信未确认成功，不登记 daily_items（重试会重新发）")
 
@@ -652,4 +674,4 @@ def run(send=True, day=None):
 
 if __name__ == "__main__":
     send = "--send" in sys.argv
-    run(send=send)
+    run(send=send, accept="--accept" in sys.argv)

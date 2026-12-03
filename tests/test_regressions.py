@@ -496,6 +496,96 @@ def test_s15_health_hint_in_mail():
     check("S15 无故障时邮件不含提示条", "信源异常" not in html2)
     check("S15 无故障时连告警符号都没有", "⚠" not in html2)
 
+def test_s16_daily_items_composite_key():
+    print("\n[S16] daily_items 复合主键：重刊不覆盖旧刊发日")
+    import os, tempfile, json
+    import state as st
+    tmp = tempfile.mkdtemp()
+    old = st.DB_PATH
+    st.DB_PATH = os.path.join(tmp, "s.db")
+    try:
+        st.init()
+        it = {"url": "https://www.laoyaoba.com/n/1141700",
+              "title_zh": "纳芯微 4.87 亿并购补上关键拼图",
+              "_subject": ["纳芯微"], "source_id": "laoyaoba"}
+        st.record_daily([it], "2026-11-24")
+        st.record_daily([it], "2026-12-03")   # 重刊同一条
+        with st.conn() as c:
+            rows = c.execute(
+                "SELECT day FROM daily_items WHERE url_key=? ORDER BY day",
+                (st.url_key(it["url"]),)).fetchall()
+        days = [r["day"] for r in rows]
+        check("S16 两次刊发都留证据", days == ["2026-11-24", "2026-12-03"], str(days))
+        # 幂等：同日重跑不产生重复行
+        st.record_daily([it], "2026-12-03")
+        with st.conn() as c:
+            n = c.execute("SELECT COUNT(*) n FROM daily_items").fetchone()["n"]
+        check("S16 同日重跑幂等", n == 2, f"n={n}")
+    finally:
+        st.DB_PATH = old
+
+
+def test_s17_permanent_url_gate():
+    print("\n[S17] URL 硬门永久有效，不被时间窗遗忘")
+    import os, tempfile
+    import state as st
+    tmp = tempfile.mkdtemp()
+    old = st.DB_PATH
+    st.DB_PATH = os.path.join(tmp, "s.db")
+    try:
+        st.init()
+        it = {"url": "https://www.laoyaoba.com/n/1141700",
+              "title_zh": "纳芯微并购", "_subject": ["纳芯微"]}
+        st.record_daily([it], "2026-11-24")
+        # 100 天后再发：旧的 7 天窗口会漏，永久门必须挡住
+        urls = st.published_urls("2027-03-05")
+        check("S17 100 天后仍记得", st.url_key(it["url"]) in urls)
+        hist = st.daily_history("2027-03-05")
+        check("S17 daily_history 默认全量", len(hist) == 1, str(len(hist)))
+        # 显式传 days 时仍能收窄
+        hist7 = st.daily_history("2027-03-05", days=7)
+        check("S17 显式 days=7 仍可收窄", len(hist7) == 0, str(len(hist7)))
+    finally:
+        st.DB_PATH = old
+
+
+def test_s18_event_index_matches_linear():
+    print("\n[S18] EventIndex 与线性扫描结果一致")
+    import dedup
+    history = [
+        {"url_key": "a.com/1", "day": "2026-11-20",
+         "title": "TI 推出面向 HEV 与 EV 牵引逆变器的电流检测新方案",
+         "subject": {"TI"}},
+        {"url_key": "b.com/2", "day": "2026-11-21",
+         "title": "英飞凌推出 76-81GHz 车载雷达 MMIC",
+         "subject": {"英飞凌"}},
+    ]
+    idx = dedup.EventIndex(history)
+    dup = {"title_zh": "TI 推出面向 HEV/EV 牵引逆变器的电流检测方案",
+           "_subject": ["TI"]}
+    fresh = {"title_zh": "圣邦微推出 4/8 通道 24 位同步采样精密 ADC",
+             "_subject": ["圣邦微"]}
+    hit = idx.find(dup["title_zh"], dedup.subject_key(dup), min_sim=0.55)
+    check("S18 换标题重发能命中", hit is not None)
+    if hit:
+        check("S18 命中带原刊发日", hit[1] == "2026-11-20", str(hit))
+    miss = idx.find(fresh["title_zh"], dedup.subject_key(fresh), min_sim=0.55)
+    check("S18 新事件不误挡", miss is None)
+
+
+def test_s19_accept_mode_banner():
+    print("\n[S19] 验收模式横幅")
+    import mail
+    html = mail.render("2026-12-03 周四", [], None, [],
+                       {"total": 0, "merged": 0},
+                       banner="验收日报（测试刊，非正式早报）")
+    check("S19 带 banner 时含验收字样", "验收日报" in html)
+    check("S19 带 banner 时有 🧪 标记", "🧪" in html)
+    html2 = mail.render("2026-12-03 周四", [], None, [],
+                        {"total": 0, "merged": 0})
+    check("S19 无 banner 时不含验收字样", "验收日报" not in html2)
+
+
 def main():
     print("=" * 60)
     print("Corp_Daily_News 回归测试")
@@ -510,7 +600,11 @@ def main():
                test_s12_already_sent_precise,
                test_s13_push_failure_not_marked_seen,
                test_s14_source_health,
-               test_s15_health_hint_in_mail):
+               test_s15_health_hint_in_mail,
+               test_s16_daily_items_composite_key,
+               test_s17_permanent_url_gate,
+               test_s18_event_index_matches_linear,
+               test_s19_accept_mode_banner):
         try:
             fn()
         except Exception as e:

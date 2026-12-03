@@ -53,18 +53,28 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_kind ON runs (kind, started_at DESC);
 
--- 日报已刊出条目（跨天去重唯一依据）
+-- 日报刊发事件表（跨天去重唯一依据）
 -- 与 seen_urls 分离：seen_urls 由 poll 每 10 分钟写入，不能当作「已发过」的证据
+--
+-- 2026-12-03 表结构变更：url_key 从主键改为与 day 组成的复合主键。
+-- 原因：原来 url_key 单主键 + INSERT OR REPLACE，意味着「一条 URL 只能记一次
+-- 刊发日」。日报重刊同一篇旧稿时，record_daily 会把旧行改写成当天 ——
+-- 于是「这条上周就刊过」的证据被抹掉，跨天去重的锚点不断后移，
+-- 出现每 N 天复活一次的循环漏稿。
+-- 复合主键 + 只 INSERT 不 REPLACE 后，一条 URL 可以有多次刊发记录，
+-- 每次刊发都留下独立证据，锚点不再被覆盖。
 CREATE TABLE IF NOT EXISTS daily_items (
-  url_key   TEXT PRIMARY KEY,
+  url_key   TEXT NOT NULL,
   day       TEXT NOT NULL,
   title     TEXT,
   subject   TEXT,
   source_id TEXT,
   sent_at   INTEGER NOT NULL,
-  is_baseline INTEGER NOT NULL DEFAULT 0
+  is_baseline INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (url_key, day)
 );
 CREATE INDEX IF NOT EXISTS daily_day ON daily_items (day);
+CREATE INDEX IF NOT EXISTS daily_url ON daily_items (url_key);
 
 -- 信源健康度（2026-11-27）
 -- 起因：DigiTimes 连续 53 轮解析失败，日报里该源条目为 0，
@@ -102,10 +112,7 @@ def conn():
 def init():
     with conn() as c:
         c.executescript(SCHEMA)
-        cols = {r["name"] for r in c.execute("PRAGMA table_info(daily_items)")}
-        if "is_baseline" not in cols:
-            c.execute("ALTER TABLE daily_items ADD COLUMN "
-                      "is_baseline INTEGER NOT NULL DEFAULT 0")
+        _migrate_daily_items(c)
         # 突发表补审计字段：过去只存 rule/title，事后无法复盘「当时怎么判的」
         acols = {r["name"] for r in c.execute("PRAGMA table_info(alerts)")}
         for col, decl in (("subject", "TEXT"), ("headline", "TEXT"),
@@ -113,6 +120,64 @@ def init():
                           ("source_id", "TEXT"), ("topic", "TEXT")):
             if col not in acols:
                 c.execute(f"ALTER TABLE alerts ADD COLUMN {col} {decl}")
+
+
+def _migrate_daily_items(c):
+    """把 daily_items 从「url_key 单主键」迁移到「(url_key, day) 复合主键」。
+
+    SQLite 改主键必须重建表：建新表 → 拷贝 → 改名 → 换索引。
+    迁移是幂等的：已经是复合主键就直接返回。
+
+    迁移前先整体备份一份到 data/state.db.bak-<时间戳>，因为 data/ 不在
+    git 里，没有版本回退保障。
+    """
+    pk = [r["name"] for r in c.execute(
+        "SELECT name FROM pragma_table_info('daily_items') WHERE pk > 0 "
+        "ORDER BY pk")]
+    if pk == ["url_key", "day"]:
+        return
+    if pk == ["url_key"]:
+        _backup_db(c)
+        c.executescript("""
+        ALTER TABLE daily_items RENAME TO daily_items_old;
+        CREATE TABLE daily_items (
+          url_key   TEXT NOT NULL,
+          day       TEXT NOT NULL,
+          title     TEXT,
+          subject   TEXT,
+          source_id TEXT,
+          sent_at   INTEGER NOT NULL,
+          is_baseline INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (url_key, day)
+        );
+        INSERT OR IGNORE INTO daily_items
+          (url_key,day,title,subject,source_id,sent_at,is_baseline)
+          SELECT url_key,day,title,subject,source_id,sent_at,is_baseline
+          FROM daily_items_old;
+        DROP TABLE daily_items_old;
+        CREATE INDEX IF NOT EXISTS daily_day ON daily_items (day);
+        CREATE INDEX IF NOT EXISTS daily_url ON daily_items (url_key);
+        """)
+        return
+    # 其它形状：不猜，报错让人来看
+    raise RuntimeError(
+        f"daily_items 主键结构异常：{pk}，迁移脚本只处理 "
+        "['url_key'] 与 ['url_key','day'] 两种形态，请人工确认。")
+
+
+def _backup_db(c):
+    """迁移前把整个 DB 复制一份（data/ 不在 git 里，没有回退保障）。"""
+    import shutil
+    from datetime import datetime, timedelta, timezone
+    bj = timezone(timedelta(hours=8))
+    stamp = datetime.now(bj).strftime("%Y%m%dT%H%M%S")
+    dst = f"{DB_PATH}.bak-{stamp}"
+    try:
+        c.execute("PRAGMA wal_checkpoint(FULL)")
+        shutil.copy2(DB_PATH, dst)
+        print(f"[state] 迁移前备份 → {dst}")
+    except Exception as e:
+        print(f"[state] 备份失败（继续迁移）: {type(e).__name__}: {e}")
 
 
 # 只剥掉跟踪类参数，保留内容相关参数（?id= / ?p= / ?artid=）。
@@ -379,15 +444,28 @@ def stats():
 
 
 # ── 日报历史（跨天去重）─────────────────────────────────────────────────
-def daily_history(before_day, days=7):
-    """before_day 之前 days 天内已刊出条目 [{day,title,subject:set}]。"""
+def daily_history(before_day, days=None):
+    """before_day 之前已刊出条目 [{day,title,subject:set}]。
+
+    days=None（默认）→ **全量历史，不设时间窗**。
+    2026-12-03 起跨期去重不再用时间窗：查重要的是「永不遗忘」，
+    时效要的是「尽快遗忘」，两个语义必须分开。时效由 freshness_ok 管，
+    查重由本表全量负责。
+
+    days=N 仍可用（按天回溯），供只想要近期窗口的调用方使用。
+    """
     import json
     with conn() as c:
-        rows = c.execute(
-            "SELECT url_key,day,title,subject FROM daily_items "
-            "WHERE (day < ? AND day >= date(?, ?)) OR is_baseline=1 "
-            "ORDER BY day DESC",
-            (before_day, before_day, f"-{days} days")).fetchall()
+        if days is None:
+            sql = ("SELECT url_key,day,title,subject FROM daily_items "
+                   "WHERE (day < ?) OR is_baseline=1 ORDER BY day DESC")
+            args = (before_day,)
+        else:
+            sql = ("SELECT url_key,day,title,subject FROM daily_items "
+                   "WHERE (day < ? AND day >= date(?, ?)) OR is_baseline=1 "
+                   "ORDER BY day DESC")
+            args = (before_day, before_day, f"-{days} days")
+        rows = c.execute(sql, args).fetchall()
     out = []
     for r in rows:
         try:
@@ -397,6 +475,18 @@ def daily_history(before_day, days=7):
         out.append({"url_key": r["url_key"], "day": r["day"],
                     "title": r["title"] or "", "subject": subj})
     return out
+
+
+def published_urls(before_day):
+    """before_day 之前**永久**刊出过的全部 URL（无时间窗）。
+
+    URL 硬门用这个：同一个 URL 只要发过一次，之后就不再发。
+    """
+    with conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT url_key FROM daily_items "
+            "WHERE (day < ?) OR is_baseline=1", (before_day,)).fetchall()
+    return {r["url_key"] for r in rows if r["url_key"]}
 
 
 def daily_has(url):
@@ -411,6 +501,11 @@ def record_daily(items, day, baseline=False):
     baseline=True 用于新建信源的首次基线：这些条目从未刊出过，但属于
     历史存量，必须在「装库那一刻」就标记为已见，否则首期会把官网全部
     历史新品一次性灌进日报。
+
+    2026-12-03：主键改为 (url_key, day) 后，同一 URL 可以记多次刊发。
+    「清同日」只删 day=当天 的行，所以重跑某一天只会重写那一天的证据，
+    不会抹掉这条 URL 在其它日期的刊发记录 —— 这正是修掉「每 N 天复活
+    一次」漏稿循环的关键。
     """
     import json
     now = int(time.time())
@@ -424,7 +519,7 @@ def record_daily(items, day, baseline=False):
             if not k:
                 continue
             c.execute(
-                "INSERT OR REPLACE INTO daily_items "
+                "INSERT OR IGNORE INTO daily_items "
                 "(url_key,day,title,subject,source_id,sent_at,is_baseline) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (k, day, (it.get("title_zh") or it.get("title") or "")[:200],

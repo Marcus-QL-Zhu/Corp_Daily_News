@@ -29,8 +29,15 @@ def _anchor(key):
     return f"sec-{key}"
 
 
-def render(day_label, top5, recruit, groups, counts, health_hint=None):
-    """groups: [{'key','name','items'}]，按 LINE_ORDER 排好"""
+def render(day_label, top5, recruit, groups, counts, health_hint=None, banner=None):
+    """groups: [{'key','name','items'}]，按 LINE_ORDER 排好
+
+    health_hint: 信源健康度提示文本（None = 全部正常，不显示）。
+    正常时不做任何提示，避免给日常阅读添噪音。
+
+    banner: 顶部醒目横幅文本（None = 不显示）。验收/测试刊用，
+    让收件人一眼知道这不是正式早报。
+    """
     P = []
     A = P.append
 
@@ -67,6 +74,14 @@ def render(day_label, top5, recruit, groups, counts, health_hint=None):
     # 位置放在顶部、正文之前：读者第一眼就知道「这期不全」，
     # 而不是读到一半才发现少了某类内容。
     # 正常时不做任何提示，避免给日常阅读添噪音。
+    if banner:
+        A('<tr><td class="px" style="padding:20px 28px 0;">')
+        A('<table width="100%" cellpadding="0" cellspacing="0" '
+          'style="background:#eef4ff;border:1px solid #b9d0f5;border-radius:6px;">')
+        A('<tr><td style="padding:12px 16px;font-size:12.5px;color:#1a3a5c;'
+          'line-height:1.7;">')
+        A(f'<b>🧪 {_esc(banner)}</b>')
+        A('</td></tr></table></td></tr>')
     if health_hint:
         A('<tr><td class="px" style="padding:20px 28px 0;">')
         A('<table width="100%" cellpadding="0" cellspacing="0" '

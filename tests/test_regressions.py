@@ -365,7 +365,7 @@ def test_s13_push_failure_not_marked_seen():
             collect_all=lambda *a, **k: [{"ok": True, "not_modified": False, "items": [it]}])
         poll.main = types.SimpleNamespace(dedupe_url=lambda x: x)
         poll.alert = types.SimpleNamespace(
-            judge_alerts=lambda *a, **k: ([{"item": it, "rule": "B", "urgency": "normal",
+            judge_alerts=lambda *a, **k: ([{"item": it, "rule": "B", "urgency": "high",
                                             "headline": "英伟达暂停向东南亚四国交付AI服务器",
                                             "detail": "d", "line": None,
                                             "topic": "AI服务器出口管制"}], [it]),
@@ -381,7 +381,7 @@ def test_s13_push_failure_not_marked_seen():
         poll.collect = types.SimpleNamespace(
             collect_all=lambda *a, **k: [{"ok": True, "not_modified": False, "items": [it2]}])
         poll.alert = types.SimpleNamespace(
-            judge_alerts=lambda *a, **k: ([{"item": it2, "rule": "B", "urgency": "normal",
+            judge_alerts=lambda *a, **k: ([{"item": it2, "rule": "B", "urgency": "high",
                                             "headline": "某条真突发", "detail": "d",
                                             "line": None, "topic": "某线索"}], [it2]),
             push=lambda *a, **k: True)           # 推送成功
@@ -415,7 +415,7 @@ def test_s14_source_health():
             st.record_source_ok(sid)
         rows, sent = health.check(notify=False)
         check("S14 首次部署不发恢复通知",
-              len(st.pending_recoveries()) == 0 and sent == 0)
+              not any(r["just_recovered"] for r in st.source_health()) and sent == 0)
         check("S14 全部正常时日报无提示",
               health.mail_hint(rows) == (None, False))
 
@@ -426,7 +426,7 @@ def test_s14_source_health():
         check("S14 单轮抖动不算源坏了", r["broken"] is False)
         st.record_source_ok("edn")
         check("S14 抖动恢复不发恢复通知",
-              len(st.pending_recoveries()) == 0)
+              not any(r["just_recovered"] for r in st.source_health()))
 
         # 场景3：连挂到阈值 → 算坏，日报出提示条
         for _ in range(config.SOURCE_FAIL_THRESHOLD):
@@ -439,14 +439,13 @@ def test_s14_source_health():
         check("S14 提示含失败轮数", f"连续失败 {config.SOURCE_FAIL_THRESHOLD} 轮" in hint)
 
         # 场景4：告警成功 → 恢复时发一次恢复通知
-        st.mark_notified("digitimes", 1)
+        st.record_source_notice("digitimes", recovered=False)
         st.record_source_ok("digitimes")
-        pend = [x["source_id"] for x in st.pending_recoveries()]
+        pend = [x["source_id"] for x in st.source_health() if x["just_recovered"]]
         check("S14 恢复后待发恢复通知", pend == ["digitimes"], f"pend={pend}")
-        st.clear_recovery("digitimes")
-        st.mark_notified("digitimes", 0)
+        st.record_source_notice("digitimes", recovered=True)
         check("S14 恢复通知发完不再重复",
-              len(st.pending_recoveries()) == 0)
+              not any(r["just_recovered"] for r in st.source_health()))
 
         # 场景5：飞书发送失败 → notified 不置位，下轮会重试
         tmp2 = tempfile.mkdtemp()
@@ -586,6 +585,30 @@ def test_s19_accept_mode_banner():
     check("S19 无 banner 时不含验收字样", "验收日报" not in html2)
 
 
+def test_s20_breaking_dedup_feedback():
+    import analyze, config, llm_dedup
+    from unittest.mock import patch
+    items = [
+        {"title": "测试公司收购测试标的", "summary": "虚构并购事实", "_breaking_alert": True},
+        {"title": "测试公司布局展望", "summary": "同一笔虚构并购的评论"},
+    ]
+    prompts = []
+
+    def response(payload, **kwargs):
+        prompts.append(payload["messages"][-1]["content"])
+        groups = [{"keep": 2, "remove": [1]}] if len(prompts) == 1 else [{"keep": 1, "remove": [2]}]
+        return {"choices": [{"message": {"content": json.dumps({"groups": groups})}}]}
+
+    with (
+        patch.object(analyze, "_post", side_effect=response),
+        patch.object(llm_dedup, "_prepare_snippets"),
+        patch.object(llm_dedup.time, "sleep"),
+    ):
+        kept, dropped, degraded = llm_dedup.dedup(config, items)
+    check("S20 判重保留已推突发且只删普通稿", kept == items[:1] and dropped == items[1:] and not degraded)
+    check("S20 错误反馈包含禁止删除的编号", len(prompts) == 2 and "remove 含已推突发 1" in prompts[1])
+
+
 def main():
     print("=" * 60)
     print("Corp_Daily_News 回归测试")
@@ -604,7 +627,7 @@ def main():
                test_s16_daily_items_composite_key,
                test_s17_permanent_url_gate,
                test_s18_event_index_matches_linear,
-               test_s19_accept_mode_banner):
+               test_s19_accept_mode_banner, test_s20_breaking_dedup_feedback):
         try:
             fn()
         except Exception as e:

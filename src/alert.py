@@ -101,7 +101,13 @@ def _card(text):
 
 
 # ── 判定 ────────────────────────────────────────────────────────────────
-ALERT_PROMPT = """你在为{company}（{industry}，{cn_lines}条产品线：{lines}）做突发新闻判定。
+_COMPANY = config.COMPANY
+_COMPANY_SHORT = config.COMPANY_SHORT
+_INDUSTRY_SHORT = config.INDUSTRY_SHORT
+_CN_LINES = config.cn_number(len(config.PRODUCT_LINES))
+_LINE_TAGS = "/".join(config.LINE_TAGS)
+
+ALERT_PROMPT = """你在为__COMPANY__（__INDUSTRY_SHORT__，__CN_LINES__条产品线：__LINE_TAGS__）做突发新闻判定。
 
 对每条资料判断：是否值得「立刻」推送给业务负责人（不等日报）。
 
@@ -114,18 +120,20 @@ B. 行业级冲击 —— 出口管制/关税/禁运/强制标准切换；头部
 - 存储、内存、面板、晶圆代工等大宗价格行情与分析
 - 由价格变化衍生的市场反应稿（板块涨跌、股价、抛售、资金流向）
 - 媒体分析稿、综述稿、流向地图、产业链推演、评论
-- {company_short}自身公告、客户新品、研报观点、拆解评测
+- __COMPANY_SHORT__自身公告、客户新品、研报观点、拆解评测
 
 输出 JSON 对象 {"items": [...]}，items 里每条一个对象，顺序与资料一致：
 {"alert": true/false,
  "rule": "A" 或 "B" 或 null,
  "urgency": "high" 或 "normal",
  "headline": "一句话，≤30字，说清谁做了什么",
- "detail": "2-3句，含关键数字与对{company_short}的直接关联，≤120字",
- "line": "{cn_lines}条线之一的中文名或 null",
- "topic": "事件线索的稳定短标签，≤14字"}
+ "detail": "2-3句，含关键数字与对__COMPANY_SHORT__的直接关联，≤120字",
+ "line": "__CN_LINES__条线之一的中文名或 null",
+ "topic": "事件线索的稳定短标签，≤14字",
+ "policy_action_date": "有原文依据的新政策动作日期 YYYY-MM-DD，或 null",
+ "policy_action_quote": "原文标题或摘要中证明该动作及日期的连续原文片段，或 null"}
 
-topic 用于 24 小时内同线索只推一次。判断方式：把这条归到它所属的那条
+topic 用于查询同线索的全部历史。判断方式：把这条归到它所属的那条
 政策/交易线索上，而不是复述这条的具体细节。同一线索的后续进展、不同
 媒体的不同说法，都必须用同一个 topic。例：
 - 「BIS新规生效，H200停售」「美AI芯片管制扩至跨境云算力」「美国会推进
@@ -136,9 +144,23 @@ topic 用于 24 小时内同线索只推一次。判断方式：把这条归到�
 alert=false 时 topic 给 null。
 
 urgency=high 仅用于出口管制/关税/禁运/头部厂重大并购。涨价降价永远不是 high。
+政策稿若只解读既有措施、重复旧事实或预测影响，紧急度为 normal。
+仅当原文明确说明政策何时发布、何时生效或何时变更适用范围等具体动作，
+才填写 policy_action_date 和 policy_action_quote。原文片段必须同时包含动作和日期。
+不要用报道日期替代动作日期，不要从“更新”“新规”等措辞推断有新动作。
 
 资料：
 {items}"""
+
+# 模板里的公司/行业/产品线占位符替换。
+# 不能用 f-string：正文里有 JSON 示例（{"items": [...]}），花括号会被当成
+# 格式字段，直接报 ValueError。改用占位符替换，正文逐字不动。
+ALERT_PROMPT = (ALERT_PROMPT
+                .replace("__COMPANY__", _COMPANY)
+                .replace("__COMPANY_SHORT__", _COMPANY_SHORT)
+                .replace("__INDUSTRY_SHORT__", _INDUSTRY_SHORT)
+                .replace("__CN_LINES__", _CN_LINES)
+                .replace("__LINE_TAGS__", _LINE_TAGS))
 
 
 def _extract_json(text):
@@ -158,7 +180,7 @@ def _extract_json(text):
     return None
 
 
-def judge_alerts(new_items, api_key=None, model="deepseek-chat", max_n=15,
+def judge_alerts(new_items, api_key=None, model=None, max_n=15,
                  return_judged=False):
     """对新条目做突发判定。
 
@@ -167,42 +189,51 @@ def judge_alerts(new_items, api_key=None, model="deepseek-chat", max_n=15,
     """
     if not new_items:
         return ([], []) if return_judged else []
-    api_key = api_key or os.environ.get("DEEPSEEK_API_KEY")
+    # 2026-12-04：模型/地址/密钥名统一从 config 取（MiniMax M3.1-Flash）
+    if api_key is None:
+        _env = getattr(config, "LLM_API_KEY_ENV", "MINIMAX_API_KEY")
+        _fb = getattr(config, "LLM_API_KEY_ENV_FALLBACK", "")
+        api_key = (os.environ.get(_env) or
+                   (os.environ.get(_fb) if _fb else "") or "")
+    model = model or config.LLM_MODEL
+    base = config.LLM_BASE
     batch = new_items[:max_n]
     lines = "\n".join(
         f'{i+1}. 标题：{it["title"]}\n   来源：{it.get("source_name","")}\n'
         f'   摘要：{(it.get("summary") or "")[:260]}'
         for i, it in enumerate(batch))
-    # 先填公司/行业/产品线占位符，再填资料。不能用 str.format，
-    # 提示词里还有 JSON 示例的花括号。
-    prompt = (ALERT_PROMPT
-              .replace("{company}", config.COMPANY)
-              .replace("{company_short}", config.COMPANY_SHORT)
-              .replace("{industry}", config.INDUSTRY_SHORT)
-              .replace("{cn_lines}", config.cn_number(len(config.PRODUCT_LINES)))
-              .replace("{lines}", "/".join(config.LINE_TAGS))
-              .replace("{items}", lines))
+    prompt = ALERT_PROMPT.replace("{items}", lines)
 
     try:
         auth = "Bearer " + api_key
-        r = requests.post("https://api.deepseek.com/v1/chat/completions",
+        # 2026-12-04：MiniMax-M3.1-Flash 是推理模型，推理 token 与正文共享
+        # max_tokens。不压推理就会 finish=length 且 content 为空。
+        _body = {"model": model,
+                 "messages": [{"role": "user", "content": prompt}],
+                 "temperature": 0.1,
+                 "max_tokens": int(getattr(config, "LLM_MAX_TOKENS", 8000)),
+                 "response_format": {"type": "json_object"}}
+        _eff = getattr(config, "LLM_REASONING_EFFORT", "") or ""
+        if _eff:
+            _body["reasoning_effort"] = _eff
+        r = requests.post(f"{base}/chat/completions",
                           headers={"Content-Type": "application/json",
                                    "Authorization": auth},
-                          json={"model": model,
-                                "messages": [{"role": "user", "content": prompt}],
-                                "temperature": 0.1, "max_tokens": 2500,
-                                "response_format": {"type": "json_object"}},
+                          json=_body,
                           timeout=90)
         r.raise_for_status()
-        obj = _extract_json(r.json()["choices"][0]["message"]["content"])
+        _msg = ((r.json().get("choices") or [{}])[0].get("message") or {})
+        _txt = (_msg.get("content") or "").strip() or \
+               (_msg.get("reasoning_content") or "").strip()
+        obj = _extract_json(_txt)
         arr = obj.get("items") if isinstance(obj, dict) else obj
         if not isinstance(arr, list):
             return ([], []) if return_judged else []
         out = []
-        # S5（2026-11-27 code review）：judged 之前直接返回整个 batch。
-        # 但模型可能只返回部分结论（实测输入 5 条、只回 2 条），
-        # 剩下 3 条其实没被判定，却会被 poll.py 当成「已判定」mark_seen
-        # —— 永久标记为已见，之后再也不会出现，等于静默丢稿。
+        # judged 之前直接返回整个 batch。但模型可能只返回部分结论
+        # （实测输入 5 条、只回 2 条），剩下 3 条其实没被判定，却会被
+        # poll.py 当成「已判定」mark_seen —— 永久标记为已见，
+        # 之后再也不会出现，等于静默丢稿。
         # 现在只把真正拿到结论的那几条算作 judged。
         judged = batch[:len(arr)]
         for it, verdict in zip(batch, arr):
@@ -216,10 +247,9 @@ def judge_alerts(new_items, api_key=None, model="deepseek-chat", max_n=15,
                 "detail": (verdict.get("detail") or "")[:300],
                 "line": verdict.get("line"),
                 "topic": (verdict.get("topic") or "")[:40] or None,
+                "policy_action_date": verdict.get("policy_action_date"),
+                "policy_action_quote": verdict.get("policy_action_quote"),
             })
-        if return_judged and len(judged) < len(batch):
-            print(f"    ! 模型只给了 {len(judged)}/{len(batch)} 条结论，"
-                  f"余 {len(batch)-len(judged)} 条留到下一轮")
         return (out, judged) if return_judged else out
     except Exception as e:
         print(f"  ! judge_alerts fail: {type(e).__name__} {str(e)[:80]}")

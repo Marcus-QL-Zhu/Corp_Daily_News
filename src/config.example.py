@@ -306,7 +306,8 @@ SOURCES = [
      "pattern": r"^/en-us/about-ti/newsroom/news-releases/", "base": "https://www.ti.com"},
     {"id": "st", "name": "STMicroelectronics", "kind": "web_list", "tier": "T1",
      "url": "https://newsroom.st.com/", "interval": 360,
-     "pattern": r"^https://newsroom\.st\.com/media-center/press-item\.html/", "base": ""},
+     "pattern": r"^https://newsroom\.st\.com/media-center/press-item\.html/", "base": "",
+     "title_selector": ".stn-card__title h3", "date_selector": ".stn-card__date", "min_items": 1},
 
     # ── 自家官网（T1，默认关闭）──
     # 官网新闻通常滞后于媒体，只作权威兜底。填好 url 和 pattern 后
@@ -324,6 +325,8 @@ SOURCES = [
     # 避免整站内容涌入评分。
     {"id": "eetrend_new", "name": "电子创新网·新品", "kind": "web_list", "tier": "T2",
      "url": "https://www.eetrend.com/newproduct.html", "interval": 240,
+     "alert_fail_threshold": 6, "fetch_attempts": 3, "request_timeout": (4, 10),
+     "list_selector": ".view-display-id-page_4 .eetrend-frontpage--cards",
      "pattern": r"/content/20\d\d-\d\d/", "base": "https://www.eetrend.com",
      "must_match": VENDOR_RE_TOKEN},
     {"id": "cntronics_new", "name": "电子元件技术网·新品", "kind": "web_list", "tier": "T2",
@@ -409,9 +412,8 @@ KEEP_FALSE_ITEMS = [
 # ── 前一日突发接续 ───────────────────────────────────────────────────
 # 为什么需要：突发通道和日报是两条管道。突发推过的行业级消息，
 # 次日日报如果因为「推过了」就不再出现，等于直接消失。
-# 规则：近 N 小时的突发接续进当日日报，同一线索只接一条。
+# 成功推送的高紧急度突发在下一期直接入刊。首期无历史时按以下窗口回看。
 ALERT_CARRYOVER_HOURS = 36   # 回看窗口，覆盖前一日全天
-ALERT_CARRYOVER_MAX = 6      # 最多接续几条，防止政策类刷屏
 ALERT_SCORE_FLOOR = {"A": 62, "B": 56}   # 已判突发的分数下限
 
 # ── 信源健康度告警（2026-11-27）────────────────────────────────────────
@@ -420,6 +422,9 @@ ALERT_SCORE_FLOOR = {"A": 62, "B": 56}   # 已判突发的分数下限
 #   连续失败 ≥ 阈值 → 飞书告警 + 日报顶部加提示条
 #   恢复            → 飞书告知
 # 阈值取 3：网络抖动是常态（一次超时下一轮就好），阈值 1 会误报。
+SEND_WEEKDAYS = (0, 1, 2, 3, 4)  # 周一至周五，使用 0 至 6 表示星期
+GAP_CARRYOVER = True
+
 SOURCE_FAIL_THRESHOLD = 3
 SOURCE_ALERT_COOLDOWN_H = 6  # 同一故障的告警去重窗口（小时）
 

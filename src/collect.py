@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import requests
+from bs4 import BeautifulSoup
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -57,7 +58,7 @@ def _parse_date(raw):
     except Exception:
         pass
     for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S",
-                "%Y-%m-%d", "%Y/%m/%d %H:%M", "%Y-%m-%dT%H:%M:%S.%f%z"):
+                "%Y-%m-%d", "%Y/%m/%d %H:%M", "%Y-%m-%dT%H:%M:%S.%f%z", "%b %d, %Y"):
         try:
             dt = datetime.strptime(raw, fmt)
             if dt.tzinfo is None:
@@ -121,15 +122,37 @@ def parse_web_list(src, text, limit=30):
     pat = re.compile(src["pattern"])
     must = re.compile(src["must_match"]) if src.get("must_match") else None
     base = src.get("base", "")
+    title_selector = src.get("title_selector")
+    date_selector = src.get("date_selector")
+    list_selector = src.get("list_selector")
+    if list_selector:
+        product_list = BeautifulSoup(text, "html.parser").select_one(list_selector)
+        if product_list is None:
+            raise ValueError("响应中找不到信源列表")
+        text = str(product_list)
     out, seen = [], set()
+    matched_href = False
     for m in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
         href, inner = m.group(1), m.group(2)
         if not pat.search(href):
             continue
-        title = _clean(inner)
+        matched_href = True
+        published = None
+        if title_selector:
+            card = BeautifulSoup(inner, "html.parser")
+            heading = card.select_one(title_selector)
+            if heading is None:
+                continue
+            title = " ".join(heading.get_text(" ", strip=True).split())
+            if date_selector:
+                date = card.select_one(date_selector)
+                if date:
+                    published = _parse_date(date.get_text(" ", strip=True))
+        else:
+            title = _clean(inner)
         if src.get("title_strip"):
             title = re.sub(src["title_strip"], "", title).strip()
-        if not (8 <= len(title) <= 110):
+        if len(title) < 8 or (not title_selector and len(title) > 110):
             continue
         if must and not must.search(title):
             continue
@@ -137,22 +160,35 @@ def parse_web_list(src, text, limit=30):
         if url in seen:
             continue
         seen.add(url)
-        out.append({"title": title, "url": url, "summary": "", "published": None})
+        out.append({"title": title, "url": url, "summary": "", "published": published})
         if len(out) >= limit:
             break
+    if list_selector and not matched_href:
+        raise ValueError("信源列表中没有匹配的文章链接")
     return out
 
 
-def collect_one(src, etag=None, last_modified=None, timeout=20):
+def collect_one(src, etag=None, last_modified=None, timeout=None):
     """抓一个源。
 
     返回 {ok, not_modified, source, count, items, etag, last_modified, ms, error?}
     """
     t0 = time.time()
+    timeout = src.get("request_timeout", 20) if timeout is None else timeout
+    attempts = src.get("fetch_attempts", 1)
+    headers = _cond_headers(etag, last_modified)
     try:
-        r = requests.get(src["url"], headers=_cond_headers(etag, last_modified),
-                         timeout=timeout)
+        for attempt in range(1, attempts + 1):
+            try:
+                r = requests.get(src["url"], headers=headers, timeout=timeout)
+                break
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                if attempt == attempts or isinstance(e, requests.exceptions.SSLError):
+                    raise
+                time.sleep(attempt)
         if r.status_code == 304:
+            if src.get("min_items") or src.get("list_selector"):
+                raise ValueError("未返回完整列表，无法验证内容")
             return {"ok": True, "not_modified": True, "source": src["id"],
                     "count": 0, "items": [], "ms": int((time.time() - t0) * 1000)}
         r.raise_for_status()
@@ -169,6 +205,10 @@ def collect_one(src, etag=None, last_modified=None, timeout=20):
                 r.encoding = r.apparent_encoding or "utf-8"
             items = parse_web_list(src, r.text)
 
+        minimum = src.get("min_items", 0)
+        if len(items) < minimum:
+            raise ValueError(f"解析到 {len(items)} 条新闻，低于预期最少 {minimum} 条")
+
         for it in items:
             it["source_id"] = src["id"]
             it["source_name"] = src["name"]
@@ -177,29 +217,29 @@ def collect_one(src, etag=None, last_modified=None, timeout=20):
         return {"ok": True, "not_modified": False, "source": src["id"],
                 "count": len(items), "items": items,
                 "etag": r.headers.get("ETag"),
-                "last_modified": r.headers.get("Last-Modified"),
+                "last_modified": r.headers.get("Last-Modified"), "attempts": attempt,
                 "ms": int((time.time() - t0) * 1000)}
     except Exception as e:
         return {"ok": False, "not_modified": False, "source": src["id"],
-                "error": f"{type(e).__name__}: {e}", "count": 0, "items": [],
+                "error": f"{type(e).__name__}: {e}", "count": 0, "items": [], "attempts": attempt,
                 "ms": int((time.time() - t0) * 1000)}
 
 
 def collect_all(sources, verbose=True, use_cache=False):
     """全量抓取。use_cache=True 时带条件请求（突发轮询用）。
 
-    源里 enabled=False 的直接跳过，告警也不计入失败——配置留占位模板时
-    不该每天报一次抓取失败。
+    每次抓取都记进 source_health（成功清零 / 失败累加），
+    供日报与飞书告警判断「哪个源坏了、坏了多久」。
     """
     import state
     out = []
     for src in sources:
         if not src.get("enabled", True):
-            if verbose:
-                print(f"  [SKIP] {src.get('id'):16} 已禁用")
             continue
         etag = lm = None
-        if use_cache:
+        # Configured content checks require a complete response.
+        use_validators = use_cache and not (src.get("min_items") or src.get("list_selector"))
+        if use_validators:
             etag, lm = state.get_http(src["id"])
         res = collect_one(src, etag, lm)
         # 健康度记账：304（未变更）也算「这个源活着」。
@@ -212,14 +252,16 @@ def collect_all(sources, verbose=True, use_cache=False):
         except Exception:
             pass
         if res.get("ok") and not res.get("not_modified"):
-            if use_cache and (res.get("etag") or res.get("last_modified")):
+            if use_validators and (res.get("etag") or res.get("last_modified")):
                 state.set_http(src["id"], res.get("etag"), res.get("last_modified"))
         if verbose:
+            attempts = res.get("attempts", 1)
+            retry = f"  请求 {attempts} 次" if attempts > 1 else ""
             if not res["ok"]:
-                print(f"  [FAIL] {res['source']:16} {res['error'][:70]}")
+                print(f"  [FAIL] {res['source']:16} {res['error'][:70]}{retry}")
             elif res.get("not_modified"):
                 print(f"  [304]  {res['source']:16} 未变更")
             else:
-                print(f"  [OK]   {res['source']:16} {res['count']:3d} 条  {res['ms']}ms")
+                print(f"  [OK]   {res['source']:16} {res['count']:3d} 条  {res['ms']}ms{retry}")
         out.append(res)
     return out

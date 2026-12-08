@@ -33,7 +33,7 @@ RSS/列表页 → LLM 评分归类 → 硬门 + 门槛 →  邮件 HTML
 |---|---|
 | **硬门与软评分分离** | 关键词堆满但跑偏的稿子，靠加权分压不住。硬门单独拦。 |
 | **事件级去重（主体交集 + 字面相似）** | 中文财经标题模板高度雷同，纯字面会把两家不相干的公司聚成一条。 |
-| **跨天去重 + 突发接续** | 昨天推过的突发，今天的日报要能看到，不能因为「昨天推过」就消失。 |
+| **跨天去重 + 突发接续** | 突发查重比对全部已推历史。高紧急度突发推送成功后，直接进入下一期日报。同期判重保留突发，删除同事件普通稿；违规输出会被拒绝并反馈给模型重判。 |
 | **渠道稿硬门** | 「某分销商开售某大厂 XX 芯片」会被判成大厂动态，实际对研发零情报价值。 |
 | **政策实质门** | 只有「管制再升级 + 某公司表态国产化」而无具体法规/日期/税率的，是废话。 |
 | **非事件稿 -20** | 研究报告、拆解实测、趋势综述没有「谁做了什么」，扣分而非直接杀。 |
@@ -48,10 +48,10 @@ RSS/列表页 → LLM 评分归类 → 硬门 + 门槛 →  邮件 HTML
 git clone <your-repo> Corp_Daily_News
 cd Corp_Daily_News
 python3 -m venv .venv && source .venv/bin/activate
-pip install requests
+pip install -r requirements.txt
 ```
 
-需要 Python 3.10+。全部依赖只有 `requests`。
+需要 Python 3.10+，依赖见 requirements.txt。
 
 ### 2. 配置密钥
 
@@ -62,6 +62,13 @@ export DAILY_FEISHU_OPEN_ID=ou_...    # 可选，飞书推送
 ```
 
 邮件发送依赖一个 SMTP 脚本（默认 `scripts/smtp.js`，Node）。不用邮件就改 `src/main.py` 的发信段。
+
+默认兼容原有 DeepSeek 配置。换用其他 OpenAI 兼容接口时，可在 `config_local.py` 配置
+`LLM_MODEL`、`LLM_BASE`、`LLM_API_KEY_ENV` 和可选的 `LLM_REASONING_EFFORT`，
+也可分别设置 `DAILY_LLM_MODEL`、`DAILY_LLM_BASE`、`DAILY_LLM_API_KEY_ENV`
+和 `DAILY_LLM_REASONING_EFFORT` 环境变量。密钥放在 `LLM_API_KEY_ENV` 指定的环境变量里。
+
+日报默认在工作日发报，可用 `SEND_WEEKDAYS` 配置。突发候选按连续两期日报的取稿时间接续，覆盖周末。
 
 ### 3. 配置（不改也可先跑，想改就复制一份）
 

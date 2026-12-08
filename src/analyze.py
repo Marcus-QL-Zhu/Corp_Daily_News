@@ -14,9 +14,42 @@ import time
 import config
 import requests
 
-API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
-BASE = "https://api.deepseek.com/v1"
-MODEL = "deepseek-chat"
+API_KEY_ENV = config.LLM_API_KEY_ENV
+API_KEY_ENV_FALLBACK = config.LLM_API_KEY_ENV_FALLBACK
+API_KEY = (os.environ.get(API_KEY_ENV) or
+           (os.environ.get(API_KEY_ENV_FALLBACK) if API_KEY_ENV_FALLBACK else "") or "")
+BASE = config.LLM_BASE
+MODEL = config.LLM_MODEL
+# 推理模型适配（2026-12-04）：MiniMax-M3.1-Flash 会把大量 token 花在
+# reasoning_content 上，max_tokens 被推理吃光后 content 为空、甚至字段
+# 不存在（实测 4 条一批 @4000 → finish=length、content 长度 0）。
+# 两道防线：① reasoning_effort=low 压低推理量；② 取文时 content 为空
+# 就退到 reasoning_content，最后再退空串，绝不 KeyError。
+REASONING_EFFORT = getattr(config, "LLM_REASONING_EFFORT", "low")
+MAX_TOKENS = int(getattr(config, "LLM_MAX_TOKENS", 8000))
+
+
+def _msg_text(data):
+    """从 chat completion 响应里取正文，容忍推理模型的空 content。"""
+    try:
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+    except Exception:
+        return ""
+    text = (msg.get("content") or "").strip()
+    if text:
+        return text
+    # 推理模型可能把结果全写在 reasoning_content；能救回来就用
+    return (msg.get("reasoning_content") or "").strip()
+
+
+def _payload(messages, temperature, max_tokens):
+    """统一的请求体。推理模型才带 reasoning_effort。"""
+    p = {"model": MODEL, "messages": messages,
+         "temperature": temperature, "max_tokens": max_tokens,
+         "response_format": {"type": "json_object"}}
+    if REASONING_EFFORT:
+        p["reasoning_effort"] = REASONING_EFFORT
+    return p
 
 
 def _post(payload, retries=3, timeout=90):
@@ -121,16 +154,13 @@ def build_prompt(cfg, batch):
 
 def analyze_batch(cfg, batch):
     prompt = build_prompt(cfg, batch)
-    payload = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.2, "max_tokens": 4000,
-               "response_format": {"type": "json_object"}}
-    # deepseek json_object 需要 object，用数组包裹
-    payload["messages"][0]["content"] = prompt.replace(
-        "只输出 JSON 数组", '输出 JSON 对象 {"items": [...]}，items 是数组').replace(
-        "长度必须等于", "长度必须等于")
+    # json_object 需要 object，用数组包裹
+    prompt = prompt.replace(
+        "只输出 JSON 数组", '输出 JSON 对象 {"items": [...]}，items 是数组')
+    payload = _payload([{"role": "user", "content": prompt}], 0.2, MAX_TOKENS)
     try:
         data = _post(payload)
-        text = data["choices"][0]["message"]["content"]
+        text = _msg_text(data)
         obj = _extract_json(text)
         if isinstance(obj, dict):
             items = obj.get("items") or obj.get("data") or []
@@ -151,12 +181,11 @@ def analyze_one(cfg, item):
     prompt = build_prompt(cfg, [item])
     prompt = prompt.replace("只输出 JSON 数组", '输出 JSON 对象 {"items": [...]}').replace(
         f"长度必须等于 1", "items 长度必须等于 1")
-    payload = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.2, "max_tokens": 1200,
-               "response_format": {"type": "json_object"}}
+    payload = _payload([{"role": "user", "content": prompt}], 0.2,
+                       min(MAX_TOKENS, 4000))
     try:
         data = _post(payload)
-        obj = _extract_json(data["choices"][0]["message"]["content"])
+        obj = _extract_json(_msg_text(data))
         if isinstance(obj, dict):
             items = obj.get("items") or []
             return items[0] if items else None
@@ -183,7 +212,12 @@ def _save_cache(c):
 
 def _ckey(it):
     import hashlib
-    return hashlib.sha256((it.get("url","") + "|" + it.get("title","")).encode()).hexdigest()[:32]
+    # 2026-12-04：把模型名编进缓存键。换模型（deepseek-chat →
+    # MiniMax-M3.1-Flash）后，旧判定不能继续命中，否则新模型根本
+    # 不会被调用，缓存成了「换模型无效」的隐形黑洞。
+    # 旧键的条目留在文件里不动，只是不再命中（不影响正确性）。
+    return hashlib.sha256((MODEL + "|" + it.get("url", "") + "|" +
+                           it.get("title", "")).encode()).hexdigest()[:32]
 
 
 def analyze_all(cfg, items, batch_size=8):
@@ -192,6 +226,7 @@ def analyze_all(cfg, items, batch_size=8):
     for it in items:
         hit = cache.get(_ckey(it))
         if hit:
+            it.setdefault("_raw_summary", it.get("summary") or "")
             it.update(hit)
     todo = [it for it in items if _ckey(it) not in cache]
     if len(todo) < len(items):
@@ -224,6 +259,7 @@ def analyze_all(cfg, items, batch_size=8):
                 score = 0
             entities = [cfg.norm_entity(x) for x in (r.get("entities") or [])
                         if isinstance(x, str)]
+            it.setdefault("_raw_summary", it.get("summary") or "")
             it.update({
                 "keep": bool(r.get("keep", False)),
                 "score": score,
@@ -335,12 +371,11 @@ pull 最多 3 条，push 最多 3 条。任一侧为空就给空数组。
 今日新闻：
 {brief}"""
 
-    payload = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.3, "max_tokens": 2000,
-               "response_format": {"type": "json_object"}}
+    payload = _payload([{"role": "user", "content": prompt}], 0.3,
+                       MAX_TOKENS if REASONING_EFFORT else 2000)
     try:
         data = _post(payload)
-        obj = _extract_json(data["choices"][0]["message"]["content"])
+        obj = _extract_json(_msg_text(data))
         if not isinstance(obj, dict):
             return None
         pull = [x for x in (obj.get("pull") or []) if isinstance(x, dict) and x.get("fact")]

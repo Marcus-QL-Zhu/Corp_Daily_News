@@ -11,10 +11,11 @@
 常驻循环：python3 poll.py --loop 600
 """
 import os
+import re
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import date, datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -22,7 +23,6 @@ import alert
 import collect
 import config
 import dedup
-import health
 import main
 import state
 
@@ -30,38 +30,52 @@ OPEN_ID = config.FEISHU_OPEN_ID
 INTERVAL = 600  # 10 分钟
 
 
-def _find_dup(h, subj, topic, recent):
-    """24 小时内是否已推过同一事件 / 同一线索。
+def _policy_action_date(hit):
+    """接受能在标题或摘要中逐字核对的新政策动作及日期。"""
+    if hit.get("rule") != "B":
+        return None
+    item = hit["item"]
+    published = item.get("published")
+    quote = hit.get("policy_action_quote")
+    if not published or not isinstance(quote, str) or len(quote.strip()) < 12:
+        return None
+    quote = " ".join(quote.split())
+    if not any(quote in " ".join((item.get(k) or "").split()) for k in ("title", "summary")):
+        return None
+    try:
+        action = date.fromisoformat(hit.get("policy_action_date") or "")
+    except (TypeError, ValueError):
+        return None
+    date_patterns = (
+        rf"\b{action.year}[-/]0?{action.month}[-/]0?{action.day}\b",
+        rf"(?<!\d)0?{action.month}月\s*0?{action.day}日",
+        rf"\b(?:{action:%B}|{action:%b})\.?\s+0?{action.day}\b",
+        rf"\b0?{action.day}\s+(?:{action:%B}|{action:%b})\b",
+    )
+    if not any(re.search(pattern, quote, re.IGNORECASE) for pattern in date_patterns):
+        return None
+    article_day = published.astimezone(main.BJ).date()
+    if not 0 <= (article_day - action).days <= 3:
+        return None
+    return action
 
-    四道判定，任一命中即冷却：
-      1. topic 完全相同 —— 模型给的稳定线索标签。政策性新闻（出口管制、关税）
-         抽不出实体、字面又千差万别，只能靠这一层。
-      2. topic 近似相同 —— 模型给同一件事的 topic 写法不统一
-         （「美对华AI芯片出口管制」vs「AI服务器出口管制」），
-         精确相等挡不住，会把昨天推过的同一件事再推一遍。
-      3. 同事件 —— 主体交集 + 标题字面相似（dedup.same_event），兜住
-         模型 topic 给得不一致的漏网。
-      4. 共享实词片段 —— 同一件事不同媒体的标题字面差很远
-         （「美国新规生效，英伟达停供四国服务器」vs
-         「断供！英伟达暂停向东南亚四国交付AI服务器」，字面相似度仅 0.312），
-         但会共享「英伟达」「四国」「服务器」等实词。
-    """
-    headline = h.get("headline") or ""
-    if topic:
-        for prev in recent:
-            pt = (prev.get("topic") or "").strip()
-            if pt and pt == topic:
-                return {**prev, "by": "topic"}
-        for prev in recent:
-            if dedup.same_topic(topic, prev.get("topic")):
-                return {**prev, "by": "topic-similar"}
-    for prev in recent:
-        if dedup.same_event(subj, headline,
-                            prev.get("subject"), prev.get("headline") or ""):
-            return {**prev, "by": "event"}
-    for prev in recent:
-        if dedup.shared_terms(headline, prev.get("headline") or ""):
-            return {**prev, "by": "terms"}
+
+def _find_dup(hit, subject, topic, history):
+    """永久比较同一事件，同一政策有可核对的后续动作时允许另报。"""
+    headline = hit.get("headline") or ""
+    action = _policy_action_date(hit)
+    for prev in history:
+        if dedup.same_topic(topic, prev.get("topic")):
+            by = "topic" if topic == prev.get("topic") else "topic-similar"
+        elif dedup.same_event(subject, headline, prev.get("subject"), prev.get("headline") or ""):
+            by = "event"
+        elif dedup.shared_terms(headline, prev.get("headline") or ""):
+            by = "terms"
+        else:
+            continue
+        if action and action > datetime.fromtimestamp(prev["sent_at"], main.BJ).date():
+            continue
+        return {**prev, "by": by}
     return None
 
 
@@ -77,14 +91,6 @@ def one_round(verbose=True, dry=False):
     """
     t0 = time.time()
     res = collect.collect_all(config.SOURCES, verbose=verbose, use_cache=True)
-
-    # 信源健康度：采集完立刻检查，源坏了当场发飞书。
-    # 不等日报 —— 突发轮询每 10 分钟一次，比日报快得多，
-    # 源彻底坏掉时能第一时间知道。
-    try:
-        health.check(notify=True)
-    except Exception as e:
-        print(f"  [健康度] 检查异常（不影响轮询）: {type(e).__name__}: {str(e)[:80]}")
 
     raw_new = []
     errors = 0
@@ -113,8 +119,14 @@ def one_round(verbose=True, dry=False):
     if verbose:
         print(f"  新条目 {len(fresh)} 条，进入突发判定")
 
-    hits, judged = alert.judge_alerts(fresh, api_key=os.environ.get("DEEPSEEK_API_KEY"),
-                                     return_judged=True)
+    candidates, judged = alert.judge_alerts(fresh, return_judged=True)
+    hits = [h for h in candidates if h.get("urgency") == "high"]
+    daily = [h["item"] for h in candidates if h.get("urgency") != "high"]
+    if daily:
+        if not dry:
+            state.queue_daily_candidates(daily)
+        if verbose:
+            print(f"    日报候选 {len(daily)} 条")
     summary["alerts"] = len(hits)
 
     # 判定过的才登记为已见；未判定的留在下一轮（不写 seen_urls）
@@ -123,20 +135,19 @@ def one_round(verbose=True, dry=False):
         if verbose:
             print(f"    本轮只判定 {len(judged)}/{len(fresh)} 条，"
                   f"余 {summary['deferred']} 条留到下一轮")
-    # 命中的条目先不登记为已见：推送可能失败（免打扰时段 / 飞书报错），
+    # 高紧急度的条目先不登记为已见：推送可能失败（免打扰时段 / 飞书报错），
     # 一旦登记就等于永久丢弃。原流程在这里把 hits 全部 mark_seen，
     # 结果 22:00-07:00 之间的突发判定被系统性吞掉（静默丢稿）。
-    # 只有真正处理完的条目才登记：判了没命中的、命中且推送成功的、
-    # 命中但被事件冷却挡下的。推送失败的留在外面等下一轮再推。
+    # 判定结束并存入日报候选的条目可登记为已见。高紧急度条目在推送成功或去重后登记。
     judged_keys = {state.url_key(it.get("url")) for it in judged if it.get("url")}
     hit_keys = {state.url_key(h["item"].get("url")) for h in hits if h["item"].get("url")}
-    settled = judged_keys - hit_keys      # 判了但没命中突发：正常登记
+    settled = judged_keys - hit_keys      # 已判定且无需即时推送
     if not dry and settled:
         state.mark_seen([it for it in judged
                          if state.url_key(it.get("url")) in settled], None)
 
-    # 事件级冷却：同一事件 24 小时内只推第一条（SPEC §0.2 去重红线）
-    recent = state.recent_alerts(hours=24)
+    # 查询全部已推历史，同一事件换链接仍会去重。
+    history = state.alert_history() if hits else []
     for h in hits:
         it = h["item"]
         if state.already_alerted(it.get("url")):
@@ -146,7 +157,7 @@ def one_round(verbose=True, dry=False):
             continue
         subj = dedup.subject_key(it)
         topic = (h.get("topic") or "").strip()
-        dup = _find_dup(h, subj, topic, recent)
+        dup = _find_dup(h, subj, topic, history)
         if dup:
             summary["cooldown"] += 1
             if verbose:
@@ -154,15 +165,16 @@ def one_round(verbose=True, dry=False):
                 why = {"topic": "同线索", "topic-similar": "同线索(近似)",
                        "event": "同事件", "terms": "共享关键词"}.get(
                            dup.get("by"), "同事件")
-                print(f"    冷却（{why}，已于 {ts} 推过 "
+                print(f"    历史去重（{why}，已于 {ts} 推过 "
                       f"「{(dup.get('topic') or dup['headline'])[:16]}」）："
                       f"{h['headline'][:24]}")
-            state.mark_seen([it], None)     # 冷却命中：已处理，登记为已见
-            state.mark_judged(it.get("url"))
+            if not dry:
+                state.mark_seen([it], None)
+                state.mark_judged(it.get("url"))
             continue
         if dry:
             summary["pushed"] += 1
-            recent.append({"url_key": it.get("url"), "headline": h.get("headline") or "",
+            history.insert(0, {"url_key": it.get("url"), "headline": h.get("headline") or "",
                            "subject": subj, "topic": topic,
                            "sent_at": int(time.time())})
             if verbose:
@@ -178,7 +190,7 @@ def one_round(verbose=True, dry=False):
             state.mark_seen([it], None)     # 推送成功：登记为已见
             state.mark_judged(it.get("url"))
             summary["pushed"] += 1
-            recent.append({"url_key": it.get("url"), "headline": h.get("headline") or "",
+            history.insert(0, {"url_key": it.get("url"), "headline": h.get("headline") or "",
                            "subject": subj, "topic": topic,
                            "sent_at": int(time.time())})
             # 多推几条时间隔一下，避免飞书限流

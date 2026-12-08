@@ -159,6 +159,10 @@ def main():
         print("  修好 src/config_local.py（或环境变量）后再跑。")
         return 1
 
+    if send and not config.is_send_day(day):
+        print("今天是非发报日，顺延到下一期。")
+        return 0
+
     # 信源健康度：日报侧兜底检查一次并尝试发飞书告警。
     # poll.py 每 10 分钟也会检查，但日报是「这期内容不全」的最后一关，
     # 这里再确认一次，避免轮询进程没起来时故障被漏掉。

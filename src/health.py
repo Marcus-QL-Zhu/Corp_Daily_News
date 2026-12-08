@@ -55,12 +55,16 @@ def check(notify=True):
       [{'source_id','name','consecutive','total','error','down_for','broken'}]
     alerts_sent 是这次发出去几条飞书（0 = 没发）。
     """
-    threshold = getattr(config, "SOURCE_FAIL_THRESHOLD", 3)
+    threshold = getattr(config, "SOURCE_FAIL_THRESHOLD", 1)
+    cooldown = getattr(config, "SOURCE_ALERT_COOLDOWN_H", 6) * 3600
+    alert_thresholds = {src["id"]: src.get("alert_fail_threshold", threshold)
+                        for src in config.SOURCES}
     open_id = getattr(config, "FEISHU_OPEN_ID", "") or ""
     now = int(time.time())
 
+    records = state.source_health()
     rows = []
-    for h in state.source_health():
+    for h in records:
         broken = h["consecutive"] >= threshold
         down_for = 0
         if broken and h.get("broken_since"):
@@ -77,39 +81,26 @@ def check(notify=True):
             "broken": broken,
         })
 
-    broken_rows = [r for r in rows if r["broken"]]
-    healthy_rows = [r for r in rows if not r["broken"]]
-
     sent = 0
     if notify and open_id:
-        # ── 故障告警：连续失败 ≥ 阈值且还没告警过 → 发一次 ──
-        # 条件是「>= 阈值 且 notified=0」，不是「== 阈值」：
-        # 若飞书发送失败（比如 token 过期），notified 不会置 1，
-        # 用 == 阈值的话下一轮就再也不会重试，告警彻底丢失。
-        for r in broken_rows:
-            if r["consecutive"] < threshold:
+        for row, rec in zip(rows, records):
+            source_id = row["source_id"]
+            if source_id not in alert_thresholds:
                 continue
-            rec = next((x for x in state.source_health()
-                        if x["source_id"] == r["source_id"]), None)
-            if rec and rec.get("notified"):
+            recovered = bool(rec["just_recovered"] and row["consecutive"] == 0)
+            if recovered:
+                message = _render_recovered(row)
+                event = "恢复"
+            elif (row["consecutive"] >= alert_thresholds[source_id]
+                  and not rec["notified"] and not rec["just_recovered"]
+                  and now - rec["last_notice_at"] >= cooldown):
+                message = _render_broken(row)
+                event = "故障"
+            else:
                 continue
-            ok = _send(open_id, _render_broken(r))
-            if ok:
-                state.mark_notified(r["source_id"], 1)
-                sent += 1
-
-        # ── 恢复告知：从坏转好 → 发一次 ──
-        # 用 just_recovered 标记，而不是靠「last_ok_at 很新」判断 ——
-        # 首次部署时所有源都没有失败历史，但 last_ok_at 也是新的，
-        # 靠时间新鲜度会给每个源各发一条「已恢复」，纯属噪音。
-        for rec in state.pending_recoveries():
-            r = next((x for x in rows if x["source_id"] == rec["source_id"]), None)
-            if r is None:
-                continue
-            ok = _send(open_id, _render_recovered(r))
-            if ok:
-                state.mark_notified(r["source_id"], 0)
-                state.clear_recovery(r["source_id"])
+            if _send(open_id, message):
+                state.record_source_notice(source_id, recovered)
+                print(f"  [健康度] 已发飞书告警 {source_id} {event}")
                 sent += 1
 
     return rows, sent
@@ -120,7 +111,6 @@ def _send(open_id, text):
     try:
         import alert
         alert.send_text(open_id, text)
-        print(f"  [健康度] 已发飞书告警")
         return True
     except Exception as e:
         print(f"  [健康度] 飞书告警失败（不影响日报）: {type(e).__name__}: {str(e)[:80]}")
@@ -142,13 +132,8 @@ def _render_broken(r):
 
 
 def _render_recovered(r):
-    lines = [
-        f"**信源恢复 · {r['name']}**",
-        "",
-        f"该源已恢复正常抓取（累计失败 {r['total']} 次）。",
-        "", "<font color=\"grey\">内容会重新进入日报。</font>",
-    ]
-    return "\n".join(lines)
+    return (f"**信源恢复 · {r['name']}**\n\n"
+            "该源已恢复抓取。后续内容将按日报规则筛选。")
 
 
 def mail_hint(rows):
@@ -164,4 +149,4 @@ def mail_hint(rows):
         + (f"，已持续 {r['down_for_text']}" if r["down_for_text"] else "") + "）"
         for r in broken)
     return (f"{len(broken)} 个信源抓取异常，本期日报缺少这些来源的内容：{names}。"
-            f"已单独发飞书告警，修复后自动恢复。"), True
+            f"抓取成功后自动恢复。"), True

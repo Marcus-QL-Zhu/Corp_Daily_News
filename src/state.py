@@ -8,10 +8,12 @@
 
 单文件 SQLite，无外部依赖。
 """
+import json
 import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime
 
 import config
 
@@ -42,6 +44,14 @@ CREATE TABLE IF NOT EXISTS alerts (
   rule      TEXT,
   title     TEXT
 );
+
+-- 普通紧急度的候选原稿，供日报在信源下线后继续筛选。
+CREATE TABLE IF NOT EXISTS daily_candidates (
+  url_key   TEXT PRIMARY KEY,
+  queued_at INTEGER NOT NULL,
+  item_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS daily_candidates_queued ON daily_candidates (queued_at);
 
 CREATE TABLE IF NOT EXISTS runs (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,7 +100,8 @@ CREATE TABLE IF NOT EXISTS source_health (
   last_fail_at  INTEGER,
   broken_since  INTEGER,                     -- 本次故障起始时刻
   notified      INTEGER NOT NULL DEFAULT 0,   -- 已发过「源坏了」飞书告警
-  just_recovered INTEGER NOT NULL DEFAULT 0   -- 刚恢复，等着发「已恢复」通知
+  just_recovered INTEGER NOT NULL DEFAULT 0,  -- 刚恢复，等着发「已恢复」通知
+  last_notice_at INTEGER NOT NULL DEFAULT 0  -- 最近一次成功的信源通知
 );
 """
 
@@ -113,6 +124,9 @@ def init():
     with conn() as c:
         c.executescript(SCHEMA)
         _migrate_daily_items(c)
+        health_columns = {r["name"] for r in c.execute("PRAGMA table_info(source_health)")}
+        if "last_notice_at" not in health_columns:
+            c.execute("ALTER TABLE source_health ADD COLUMN last_notice_at INTEGER NOT NULL DEFAULT 0")
         # 突发表补审计字段：过去只存 rule/title，事后无法复盘「当时怎么判的」
         acols = {r["name"] for r in c.execute("PRAGMA table_info(alerts)")}
         for col, decl in (("subject", "TEXT"), ("headline", "TEXT"),
@@ -274,25 +288,99 @@ def filter_unseen(items):
     return [it for it in items if url_key(it.get("url")) not in seen]
 
 
-def recent_alerts(hours=24):
-    """最近 N 小时已推送的突发，用于事件级冷却。"""
-    import json
+def queue_daily_candidates(items):
+    """保留普通紧急度候选，重复处理同一 URL 时保留首次抓取记录。"""
+    now = int(time.time())
+    rows = []
+    for it in items:
+        key = url_key(it.get("url"))
+        if not key:
+            continue
+        candidate = dict(it)
+        published = candidate.get("published")
+        candidate["published"] = published.isoformat() if published else None
+        rows.append((key, now, json.dumps(candidate, ensure_ascii=False)))
+    with conn() as c:
+        c.executemany(
+            "INSERT OR IGNORE INTO daily_candidates (url_key,queued_at,item_json) VALUES (?,?,?)",
+            rows,
+        )
+
+
+def daily_candidates(since):
+    """返回日报时效窗口内的候选原稿。"""
     with conn() as c:
         rows = c.execute(
-            "SELECT url_key,title,headline,rule,urgency,subject,source_id,"
-            "topic,sent_at FROM alerts WHERE sent_at >= ? ORDER BY sent_at DESC",
-            (int(time.time()) - hours * 3600,)).fetchall()
+            "SELECT item_json FROM daily_candidates WHERE queued_at>=? ORDER BY queued_at",
+            (since,),
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = json.loads(row["item_json"])
+        if item["published"]:
+            item["published"] = datetime.fromisoformat(item["published"])
+        items.append(item)
+    return items
+
+
+def recent_alerts(hours=24):
+    """最近 N 小时已推送的突发，供日报接续。"""
+    return _read_alerts(int(time.time()) - hours * 3600)
+
+
+def alert_history():
+    """返回全部历史突发，供轮询跨来源去重。"""
+    return _read_alerts()
+
+
+def daily_breaking_alerts(previous_day, cutoff):
+    """上期取稿截止至本期取稿截止之间成功推送的高紧急度新闻。"""
+    if previous_day:
+        with conn() as c:
+            row = c.execute(
+                "SELECT r.started_at FROM runs r JOIN daily_items d ON d.day=? "
+                "AND d.is_baseline=0 AND d.sent_at BETWEEN r.started_at AND r.finished_at "
+                "WHERE r.kind='daily' AND r.ok=1 AND r.note LIKE ? "
+                "ORDER BY r.started_at DESC LIMIT 1",
+                (previous_day, previous_day + " kept=%"),
+            ).fetchone()
+        if row:
+            since = row["started_at"]
+        else:
+            from datetime import timedelta, timezone
+            bj = timezone(timedelta(hours=8))
+            since = int(datetime.fromisoformat(previous_day).replace(tzinfo=bj).timestamp())
+    else:
+        since = cutoff - config.ALERT_CARRYOVER_HOURS * 3600
+    return _read_alerts(since, cutoff)
+
+
+def _read_alerts(since=None, before=None):
+    sql = ("SELECT url_key,title,headline,rule,urgency,subject,source_id,"
+           "topic,sent_at")
+    if before is not None:
+        sql += ",detail,(SELECT url FROM seen_urls WHERE url_key=alerts.url_key) AS url"
+    sql += " FROM alerts"
+    args = ()
+    if since is not None:
+        sql += " WHERE sent_at >= ?"
+        args = (since,)
+    if before is not None:
+        sql += " AND sent_at < ? AND urgency='high'"
+        args += (before,)
+    with conn() as c:
+        rows = c.execute(sql + " ORDER BY sent_at DESC", args).fetchall()
     out = []
     for r in rows:
         try:
             subj = set(json.loads(r["subject"] or "[]"))
         except Exception:
             subj = set()
-        out.append({"url_key": r["url_key"], "title": r["title"] or "",
-                    "headline": r["headline"] or r["title"] or "",
-                    "rule": r["rule"], "urgency": r["urgency"],
-                    "subject": subj, "source_id": r["source_id"],
-                    "topic": r["topic"], "sent_at": r["sent_at"]})
+        alert = dict(r)
+        alert["title"] = alert["title"] or ""
+        alert["headline"] = alert["headline"] or alert["title"]
+        alert["subject"] = subj
+        out.append(alert)
     return out
 
 
@@ -354,33 +442,20 @@ def recent_failures(kind, since_ts):
 
 # ── 信源健康度（2026-11-27）────────────────────────────────────────────
 def record_source_ok(source_id):
-    """一次抓取成功：清零连续失败计数。
-
-    just_recovered 只在「这个源之前真的坏过」时置 1。
-    首次部署时所有源都没有失败历史，last_ok_at 也是新的 ——
-    若靠时间新鲜度判断恢复，会给每个源各发一条「已恢复」，纯属噪音。
-    """
-    now = int(time.time())
+    """记录一次成功，保留尚未送达的恢复通知。"""
     with conn() as c:
-        row = c.execute("SELECT consecutive, notified, total FROM source_health "
-                        "WHERE source_id=?", (source_id,)).fetchone()
-        # 只有「确实告警过」才算坏过。抖动失败 1~2 轮就恢复的源，
-        # 不该在恢复时再发一条「信源恢复」。
-        was_broken = bool(row and row["notified"])
         c.execute(
-            "INSERT INTO source_health (source_id, consecutive, total, last_ok_at, "
-            "broken_since, notified, just_recovered) VALUES (?,0,0,?,NULL,0,?) "
-            "ON CONFLICT(source_id) DO UPDATE SET consecutive=0, last_ok_at=?, "
-            "broken_since=NULL, notified=0, just_recovered=?",
-            # 5 个占位符：insert 的 (source_id, last_ok_at, just_recovered)
-            #           update 的 (last_ok_at, just_recovered)
-            (source_id, now, 1 if was_broken else 0,
-             now, 1 if was_broken else 0))
-        return was_broken
+            "INSERT INTO source_health (source_id, last_ok_at) VALUES (?,?) "
+            "ON CONFLICT(source_id) DO UPDATE SET consecutive=0, "
+            "last_ok_at=excluded.last_ok_at, broken_since=NULL, "
+            "just_recovered=MAX(source_health.just_recovered, source_health.notified), "
+            "notified=0",
+            (source_id, int(time.time())),
+        )
 
 
 def record_source_fail(source_id, error=""):
-    """一次抓取失败：累加计数。返回 (连续失败次数, 是否首次失败)。"""
+    """一次抓取失败：累加计数。返回 (连续失败次数, 是否首次跨过阈值)。"""
     now = int(time.time())
     with conn() as c:
         row = c.execute("SELECT consecutive, broken_since FROM source_health "
@@ -399,7 +474,8 @@ def record_source_fail(source_id, error=""):
 
 
 def source_health():
-    """所有源的健康度快照（dict 列表）。"""
+    """所有源的健康度快照 [{source_id, consecutive, total, last_error,
+    last_ok_at, last_fail_at, broken_since, notified}]"""
     with conn() as c:
         rows = c.execute("SELECT * FROM source_health").fetchall()
     return [dict(r) for r in rows]
@@ -410,25 +486,22 @@ def degraded_sources(threshold=1):
     return [h for h in source_health() if h["consecutive"] >= threshold]
 
 
-def pending_recoveries():
-    """待发「已恢复」通知的源（just_recovered=1）。"""
+def record_source_notice(source_id, recovered):
+    """在飞书确认送达后记录告警或恢复及冷却起点。"""
+    now = int(time.time())
     with conn() as c:
-        rows = c.execute("SELECT * FROM source_health WHERE just_recovered=1").fetchall()
-    return [dict(r) for r in rows]
-
-
-def clear_recovery(source_id):
-    """清掉 just_recovered 标记（通知已发）。"""
-    with conn() as c:
-        c.execute("UPDATE source_health SET just_recovered=0 WHERE source_id=?",
-                  (source_id,))
-
-
-def mark_notified(source_id, flag=1):
-    """标记某源是否已发过飞书告警，避免同一故障反复打扰。"""
-    with conn() as c:
-        c.execute("UPDATE source_health SET notified=? WHERE source_id=?",
-                  (flag, source_id))
+        if recovered:
+            c.execute(
+                "UPDATE source_health SET just_recovered=0, last_notice_at=? WHERE source_id=?",
+                (now, source_id),
+            )
+        else:
+            # 日报可能在飞书发送期间成功抓取同一个源。
+            c.execute(
+                "UPDATE source_health SET notified=(consecutive>0), "
+                "just_recovered=(consecutive=0), last_notice_at=? WHERE source_id=?",
+                (now, source_id),
+            )
 
 
 def stats():
@@ -444,6 +517,90 @@ def stats():
 
 
 # ── 日报历史（跨天去重）─────────────────────────────────────────────────
+def last_published_day(before_day, lookback_days=30):
+    """上一次真正发报的日期（严格早于 before_day）。没有则返回 None。
+
+    用途：周末不发报后，周一要覆盖「上次发报日之后」的全部新闻，
+    而不是固定回溯 N 天 —— 固定窗口在长周末/假期会直接漏稿。
+    """
+    with conn() as c:
+        r = c.execute(
+            "SELECT day FROM daily_items "
+            "WHERE day < ? AND is_baseline=0 AND day >= date(?, ?) "
+            "ORDER BY day DESC LIMIT 1",
+            (before_day, before_day, f"-{lookback_days} days")).fetchone()
+    return r["day"] if r else None
+
+
+def last_send_issue_day(before_day, lookback_days=30):
+    """上一次落在「发报日」上的刊期（严格早于 before_day）。
+
+    周末不发报后，周末的 daily_items 不算有效刊期 —— 周一要越过它们
+    找到上周五，作为「距上次发报」的基准。
+    """
+    for d in _issue_days(before_day, lookback_days):
+        if config.is_send_day(d):
+            return d
+    return None
+
+
+def _issue_days(before_day, lookback_days):
+    with conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT day FROM daily_items "
+            "WHERE day < ? AND is_baseline=0 AND day >= date(?, ?) "
+            "ORDER BY day DESC",
+            (before_day, before_day, f"-{lookback_days} days")).fetchall()
+    return [r["day"] for r in rows]
+
+
+def release_gap_days(prev_day, today, dry=False):
+    """把 (prev_day, today) 之间的非发报日刊期「释放」回待发池。
+
+    启用「周末不发报」后，历史库里还会留着当年周末发出的薄报记录。
+    这些条目必须从 daily_items 里删掉，否则 2.1 跨天去重会把它们当成
+    「已刊出」直接拦掉，周一的补发根本补不回来。
+
+    dry=True 只统计不删（演练不能改状态）。
+    返回被释放的刊期列表 [{day, titles}]，供调用方清理 vault 里的旧索引。
+    """
+    released = []
+    if not prev_day:
+        return released
+    with conn() as c:
+        rows = c.execute(
+            "SELECT day, url_key, title FROM daily_items "
+            "WHERE day > ? AND day < ? AND is_baseline=0 ORDER BY day",
+            (prev_day, today)).fetchall()
+        gap_days = sorted({r["day"] for r in rows if not config.is_send_day(r["day"])})
+        for d in gap_days:
+            titles = [r["title"] for r in rows if r["day"] == d]
+            if not dry:
+                c.execute("DELETE FROM daily_items WHERE day=? AND is_baseline=0", (d,))
+            released.append({"day": d, "titles": titles})
+    return released
+
+
+def gap_issue_days(prev_day, today):
+    """(prev_day, today) 之间的非发报日（用于从 vault 捞回周末稿）。
+
+    不依赖 daily_items 里是否还留着记录 —— vault 才是归档真相。
+    """
+    from datetime import date, timedelta
+    try:
+        a = date.fromisoformat(str(prev_day)[:10])
+        b = date.fromisoformat(str(today)[:10])
+    except Exception:
+        return []
+    out = []
+    d = a + timedelta(days=1)
+    while d < b:
+        if not config.is_send_day(d.isoformat()):
+            out.append(d.isoformat())
+        d += timedelta(days=1)
+    return out
+
+
 def daily_history(before_day, days=None):
     """before_day 之前已刊出条目 [{day,title,subject:set}]。
 

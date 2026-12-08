@@ -101,7 +101,6 @@ DISTRIBUTORS = globals().get("DISTRIBUTORS") or []
 DISTRIBUTOR_ACTIONS = globals().get("DISTRIBUTOR_ACTIONS") or []
 
 ALERT_CARRYOVER_HOURS = globals().get("ALERT_CARRYOVER_HOURS", 36)
-ALERT_CARRYOVER_MAX = globals().get("ALERT_CARRYOVER_MAX", 6)
 
 # ── 信源健康度告警（2026-11-27）────────────────────────────────────────
 # 起因：DigiTimes 连续 53 轮解析失败，日报里该源条目为 0，
@@ -131,6 +130,31 @@ KEEP_FALSE_ITEMS = globals().get("KEEP_FALSE_ITEMS") or [
 THRESHOLDS = globals().get("THRESHOLDS", {"T1": 40, "T1_5": 44, "T2": 44})
 LOOKBACK_DAYS = globals().get("LOOKBACK_DAYS", 7)
 TOP_N = globals().get("TOP_N", 5)
+
+# OpenAI-compatible LLM provider. Existing DeepSeek configurations remain valid.
+LLM_MODEL = os.environ.get("DAILY_LLM_MODEL") or globals().get("LLM_MODEL", "deepseek-chat")
+LLM_BASE = os.environ.get("DAILY_LLM_BASE") or globals().get("LLM_BASE", "https://api.deepseek.com/v1")
+LLM_API_KEY_ENV = os.environ.get("DAILY_LLM_API_KEY_ENV") or globals().get("LLM_API_KEY_ENV", "DEEPSEEK_API_KEY")
+LLM_API_KEY_ENV_FALLBACK = globals().get("LLM_API_KEY_ENV_FALLBACK", "")
+LLM_REASONING_EFFORT = os.environ.get("DAILY_LLM_REASONING_EFFORT") or globals().get("LLM_REASONING_EFFORT", "")
+LLM_MAX_TOKENS = globals().get("LLM_MAX_TOKENS", 8000)
+
+LLM_DEDUP = globals().get("LLM_DEDUP", True)
+LLM_DEDUP_MODEL = globals().get("LLM_DEDUP_MODEL", "")
+LLM_DEDUP_TIMEOUT = globals().get("LLM_DEDUP_TIMEOUT", 60)
+LLM_DEDUP_RETRIES = globals().get("LLM_DEDUP_RETRIES", 3)
+LLM_DEDUP_ROUNDS = globals().get("LLM_DEDUP_ROUNDS", 3)
+LLM_DEDUP_SNIPPET = globals().get("LLM_DEDUP_SNIPPET", 500)
+LLM_DEDUP_BODY_TIMEOUT = globals().get("LLM_DEDUP_BODY_TIMEOUT", 10)
+
+FRESHNESS_DAYS = globals().get("FRESHNESS_DAYS", 3)
+GAP_CARRYOVER = globals().get("GAP_CARRYOVER", True)
+SEND_WEEKDAYS = globals().get("SEND_WEEKDAYS", (0, 1, 2, 3, 4))
+
+
+def is_send_day(day_str):
+    from datetime import date
+    return date.fromisoformat(str(day_str)[:10]).weekday() in SEND_WEEKDAYS
 
 POLICY_FACT_RE = globals().get("POLICY_FACT_RE") or (
     r"(\d+(\.\d+)?\s*%|\d+\s*个?百分?点|"
